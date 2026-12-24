@@ -84,10 +84,15 @@ class AnalysisTap {
 
     /** Audio thread: filter, integrate, and occasionally publish a snapshot. No allocation. */
     fun process(block: AudioBlock) {
-        if (!enabled || block.frameCount == 0 || sampleRate <= 0 || channelCount <= 0) return
+        if (!enabled || block.frameCount == 0 || sampleRate <= 0) return
         val samples = block.samples
-        val frames = block.frameCount
-        val channels = channelCount
+        // Use the block's own channel count and clamp to the buffer that is
+        // actually there: Media3 can deliver a block of any size or channel
+        // layout (route/format change), and the tap must never index past it.
+        val channels = block.channelCount
+        if (channels <= 0) return
+        val frames = minOf(block.frameCount, samples.size / channels)
+        if (frames <= 0) return
         val invChannels = 1f / channels
         val leak = leakCoefficient
 

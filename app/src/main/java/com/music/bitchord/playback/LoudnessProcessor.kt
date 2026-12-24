@@ -2,6 +2,7 @@ package com.music.bitchord.playback
 
 import com.music.bitchord.playback.audio.AudioBlock
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.exp
 
 /**
@@ -140,9 +141,14 @@ class LoudnessProcessor {
     }
 
     fun process(block: AudioBlock) {
-        val frames = block.frameCount
-        val channels = channelCount
-        if (frames == 0 || channels < 1 || sampleRate <= 0) return
+        // Use the block's own channel count and clamp to the buffer that is
+        // actually present: Media3 can deliver a block of any size or channel
+        // layout (route/format change), and the limiter must never index past it.
+        val channels = block.channelCount
+        if (block.frameCount == 0 || channels < 1 || sampleRate <= 0) return
+        val samples = block.samples
+        val frames = minOf(block.frameCount, samples.size / channels)
+        if (frames <= 0) return
 
         val targetGain = targetGain()
         val targetTrim = trimTarget
@@ -171,7 +177,6 @@ class LoudnessProcessor {
         }
 
         isActive = true
-        val samples = block.samples
         var gain = currentGain
         var trim = currentTrim
         var gr = reduction

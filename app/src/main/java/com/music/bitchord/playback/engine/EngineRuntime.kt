@@ -44,7 +44,7 @@ class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
         .getSharedPreferences("audio_engine", Context.MODE_PRIVATE)
 
     override fun manualProfileFor(deviceKey: String): String? =
-        prefs.getString("manual_profile_$deviceKey", null)
+        runCatching { prefs.getString("manual_profile_$deviceKey", null) }.getOrNull()
 
     override fun setManualProfile(deviceKey: String, profileId: String?) {
         val editor = prefs.edit()
@@ -53,19 +53,24 @@ class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
         editor.apply()
     }
 
-    override fun autoEqEnabled(): Boolean = prefs.getBoolean("auto_eq_enabled", false)
+    override fun autoEqEnabled(): Boolean =
+        runCatching { prefs.getBoolean("auto_eq_enabled", false) }.getOrDefault(false)
 
     override fun setAutoEqEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("auto_eq_enabled", enabled).apply()
     }
 
-    override fun autoStrength(): Float = prefs.getFloat("auto_strength", 50f).coerceIn(0f, 100f)
+    override fun autoStrength(): Float {
+        val stored = runCatching { prefs.getFloat("auto_strength", 50f) }.getOrDefault(50f)
+        return if (stored.isFinite()) stored.coerceIn(0f, 100f) else 50f
+    }
 
     override fun setAutoStrength(percent: Float) {
         prefs.edit().putFloat("auto_strength", percent.coerceIn(0f, 100f)).apply()
     }
 
-    override fun learnedTasteEnabled(): Boolean = prefs.getBoolean("learned_taste_enabled", true)
+    override fun learnedTasteEnabled(): Boolean =
+        runCatching { prefs.getBoolean("learned_taste_enabled", true) }.getOrDefault(true)
 
     override fun setLearnedTasteEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("learned_taste_enabled", enabled).apply()

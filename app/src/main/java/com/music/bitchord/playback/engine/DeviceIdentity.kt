@@ -104,18 +104,59 @@ object DeviceIdentityFactory {
      * are dropped to match [com.music.bitchord.playback.AudioRouting].
      */
     fun fromAudioDeviceInfo(info: AudioDeviceInfo): DeviceIdentity {
-        val category = categoryOf(info.type)
-        val rawName = info.productName?.toString()?.trim().orEmpty()
-        val productName = when (category) {
+        val type = try {
+            info.type
+        } catch (_: Throwable) {
+            AudioDeviceInfo.TYPE_UNKNOWN
+        }
+        return fromFields(
+            type = type,
+            // productName and address can throw SecurityException on Android 12+
+            // when BLUETOOTH_CONNECT is not granted. Either way the identity falls
+            // back to a name-only key instead of taking the process down.
+            productName = {
+                try {
+                    info.productName?.toString()
+                } catch (_: Throwable) {
+                    null
+                }
+            },
+            address = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        info.address
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+            },
+        )
+    }
+
+    /** Field-accessor variant of [fromAudioDeviceInfo]; every read is guarded. */
+    internal fun fromFields(
+        type: Int,
+        productName: () -> CharSequence?,
+        address: () -> String?,
+    ): DeviceIdentity {
+        val category = categoryOf(type)
+        val rawName = try {
+            productName()?.toString()?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val name = when (category) {
             DeviceCategory.BUILTIN_SPEAKER, DeviceCategory.WIRED -> ""
             else -> rawName
         }
-        val address = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching { info.address }.getOrNull()
-        } else {
+        val addr = try {
+            address()
+        } catch (_: Throwable) {
             null
         }
-        return identity(DeviceDescriptor(category, productName, address))
+        return identity(DeviceDescriptor(category, name, addr))
     }
 
     fun categoryOf(deviceType: Int): DeviceCategory = when (deviceType) {

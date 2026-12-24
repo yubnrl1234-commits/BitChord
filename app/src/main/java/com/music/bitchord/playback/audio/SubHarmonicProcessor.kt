@@ -89,7 +89,8 @@ class SubHarmonicProcessor {
         if (block.channelCount != 2) return
         wasActive = true
         val samples = block.samples
-        val frames = block.frameCount
+        val frames = minOf(block.frameCount, samples.size / 2)
+        if (frames <= 0) return
         val target = targetMix
         val mixStep = mixSmooth
         var m = mix

@@ -293,8 +293,17 @@ object CrashReporter {
     private fun readExitTrace(info: ApplicationExitInfo): String {
         return try {
             info.traceInputStream?.use { input ->
-                val bytes = input.readNBytes(MAX_TRACE_BYTES)
-                String(bytes, Charsets.UTF_8)
+                // Read in a loop: InputStream.readNBytes is not available on
+                // API 30-32, where this code also runs.
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8 * 1024)
+                while (out.size() < MAX_TRACE_BYTES) {
+                    val wanted = minOf(buffer.size, MAX_TRACE_BYTES - out.size())
+                    val read = input.read(buffer, 0, wanted)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
             }.orEmpty()
         } catch (_: Throwable) {
             ""

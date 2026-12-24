@@ -53,6 +53,9 @@
 # new use reaches it by name.
 -dontwarn org.bouncycastle.**
 -keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
+# Native impulse-response convolver: JNI looks up these classes and their
+# external methods by exact name (Java_com_music_bitchord_playback_audio_convolver_ImpulseConvolverRenderer_*).
+-keep class com.music.bitchord.playback.audio.convolver.** { *; }
 # The vendored FFmpeg extension's JNI calls back into this by name to grow
 # its output buffer (native/ffmpeg/ffmpeg_jni.cc, JNI_OnLoad).
 -keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
@@ -67,6 +70,9 @@
 # Our own @Serializable models, whole: kotlinx.serialization's bundled rules
 # cover the generated serializers, and keeping the classes too costs little.
 -keep @kotlinx.serialization.Serializable class com.music.bitchord.** { *; }
+# Per-device taste models are read back from filesDir/eq_profiles/*.json.
+-keep class com.music.bitchord.playback.engine.DeviceTasteState { *; }
+-keep class com.music.bitchord.playback.engine.DeviceTasteRepository { *; }
 -keep @kotlinx.serialization.Serializable class com.my.kizzy.** { *; }
 
 # ---- WebView bridges ------------------------------------------------------------

@@ -111,7 +111,8 @@ class AnalogWarmthProcessor {
         if (block.channelCount != 2 || upCoef.isEmpty()) return
         wasActive = true
 
-        val frames = block.frameCount
+        val frames = minOf(block.frameCount, block.samples.size / 2)
+        if (frames <= 0) return
         val sr = sampleRate.toFloat()
         val blockSeconds = frames.toFloat() / sr
         val blockSmooth = 1f - exp(-blockSeconds / 0.030f)

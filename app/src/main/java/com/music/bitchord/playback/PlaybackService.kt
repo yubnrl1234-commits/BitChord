@@ -192,6 +192,7 @@ import com.music.bitchord.widget.MediaWidget
 import com.music.bitchord.widget.MediaWidgetSnapshot
 import com.music.bitchord.wear.WearBridge
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -1054,7 +1055,11 @@ class PlaybackService : MediaLibraryService() {
      */
     private var discordPresenceUp = false
 
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    /** Any uncaught coroutine failure is recorded instead of killing the process. */
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, error ->
+        com.music.bitchord.crash.CrashReporter.nonFatal("PlaybackService", error)
+    }
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob() + serviceExceptionHandler)
 
     /**
      * Warms the next two tracks' YouTube highlight loops after an eight-second
@@ -9160,6 +9165,12 @@ class PlaybackService : MediaLibraryService() {
             activeTapProvider = { activeAnalysisTap() },
             isPlayingProvider = { player?.isPlaying == true },
             onBypassChanged = { syncAnalysisTapState() },
+            // ExoPlayer throws IllegalStateException when any getter runs off
+            // the main thread (Media3 verifyApplicationThread), so all control
+            // work, including the 2 s ticker that reads player.isPlaying, must
+            // run on Main. Disk work stays on IO.
+            controlDispatcher = Dispatchers.Main.immediate,
+            ioDispatcher = Dispatchers.IO,
         )
         controller.attachTuningApplier { enabled, curve, balance ->
             equalizerProcessorA.setTuning(enabled, curve, balance)

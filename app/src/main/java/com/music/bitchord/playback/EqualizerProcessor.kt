@@ -148,8 +148,12 @@ class EqualizerProcessor : BaseAudioProcessor() {
      * Zero allocation, boxing, lambdas or locks on this path.
      */
     fun process(block: AudioBlock) {
-        val frameCount = block.frameCount
-        if (frameCount == 0 || channelCount < 1 || sampleRate <= 0) return
+        if (channelCount < 1 || sampleRate <= 0) return
+        // A block whose layout differs from the configured format is not ours
+        // to process; never index outside the caller's buffer.
+        if (block.channelCount != channelCount) return
+        val frameCount = min(block.frameCount, block.samples.size / channelCount)
+        if (frameCount == 0) return
 
         val tuning = target
         if (isFlat(tuning) && isSettled(tuning)) {

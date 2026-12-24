@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 class DeviceChangeDebouncer(
     private val scope: CoroutineScope,
     private val delayMs: Long = DEFAULT_DEBOUNCE_MS,
+    private val onError: (Throwable) -> Unit = {},
     private val onSettled: (DeviceIdentity?) -> Unit,
 ) {
     private var pending: Job? = null
@@ -21,7 +22,24 @@ class DeviceChangeDebouncer(
         pending?.cancel()
         pending = scope.launch {
             delay(delayMs)
-            onSettled(resolve())
+            val resolved = try {
+                resolve()
+            } catch (t: Throwable) {
+                reportError(t)
+                return@launch
+            }
+            try {
+                onSettled(resolved)
+            } catch (t: Throwable) {
+                reportError(t)
+            }
+        }
+    }
+
+    private fun reportError(error: Throwable) {
+        try {
+            onError(error)
+        } catch (_: Throwable) {
         }
     }
 

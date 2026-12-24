@@ -12,12 +12,13 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class ActiveDeviceTracker(
     scope: CoroutineScope,
+    private val onError: (Throwable) -> Unit = {},
     private val resolve: () -> DeviceIdentity?,
 ) {
     private val _activeDevice = MutableStateFlow<DeviceIdentity?>(null)
     val activeDevice: StateFlow<DeviceIdentity?> = _activeDevice.asStateFlow()
 
-    private val debouncer = DeviceChangeDebouncer(scope) { _activeDevice.value = it }
+    private val debouncer = DeviceChangeDebouncer(scope, onError = onError) { _activeDevice.value = it }
 
     /** Called from the existing AudioDeviceCallback; coalesces bursts. */
     fun requestRefresh() {
@@ -27,7 +28,15 @@ class ActiveDeviceTracker(
     /** Immediate resolution for first start, before any device event arrives. */
     fun refreshNow() {
         debouncer.cancel()
-        _activeDevice.value = resolve()
+        _activeDevice.value = try {
+            resolve()
+        } catch (t: Throwable) {
+            try {
+                onError(t)
+            } catch (_: Throwable) {
+            }
+            null
+        }
     }
 
     fun cancel() {

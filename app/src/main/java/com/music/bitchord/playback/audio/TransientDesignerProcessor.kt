@@ -61,7 +61,8 @@ class TransientDesignerProcessor {
         val maxBoost = TransientDesignerSettings.MAX_BOOST_LINEAR
         val maxCut = TransientDesignerSettings.MAX_CUT_LINEAR
         val samples = block.samples
-        val frames = block.frameCount
+        val frames = minOf(block.frameCount, samples.size / 2)
+        if (frames <= 0) return
         var fFast = fastEnv
         var fSlow = slowEnv
         var gain = smoothedGain

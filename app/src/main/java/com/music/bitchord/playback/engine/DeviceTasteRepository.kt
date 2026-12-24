@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.engine
 
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,9 +22,12 @@ class DeviceTasteRepository(
     filesDir: File,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val debounceMs: Long = DEFAULT_DEBOUNCE_MS,
+    private val onError: (Throwable) -> Unit = {},
 ) {
     private val directory = File(filesDir, DIRECTORY_NAME)
-    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val scope = CoroutineScope(
+        SupervisorJob() + ioDispatcher + CoroutineExceptionHandler { _, error -> report(error) },
+    )
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -46,8 +50,12 @@ class DeviceTasteRepository(
     fun saveDebounced(deviceKey: String, state: DeviceTasteState) {
         synchronized(pending) { pending.remove(deviceKey)?.cancel() }
         val job = scope.launch {
-            delay(debounceMs)
-            writeAtomic(deviceKey, state)
+            try {
+                delay(debounceMs)
+                writeAtomic(deviceKey, state)
+            } catch (t: Throwable) {
+                report(t)
+            }
         }
         synchronized(pending) { pending[deviceKey] = job }
     }
@@ -59,7 +67,7 @@ class DeviceTasteRepository(
     }
 
     private fun writeAtomic(deviceKey: String, state: DeviceTasteState) {
-        runCatching {
+        try {
             if (!directory.exists()) directory.mkdirs()
             val target = fileFor(deviceKey)
             val temp = File(directory, "${safeKey(deviceKey)}.json.tmp")
@@ -71,15 +79,26 @@ class DeviceTasteRepository(
                     temp.delete()
                 }
             }
+        } catch (t: Throwable) {
+            report(t)
+        }
+    }
+
+    private fun report(error: Throwable) {
+        try {
+            onError(error)
+        } catch (_: Throwable) {
         }
     }
 
     fun resetDevice(deviceKey: String) {
         synchronized(pending) { pending.remove(deviceKey)?.cancel() }
         scope.launch {
-            runCatching {
+            try {
                 fileFor(deviceKey).delete()
                 File(directory, "${safeKey(deviceKey)}.json.tmp").delete()
+            } catch (t: Throwable) {
+                report(t)
             }
         }
     }

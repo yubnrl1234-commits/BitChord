@@ -71,7 +71,7 @@ class CrossfeedProcessor {
             }
             return
         }
-        if (channelCount != 2) return
+        if (channelCount != 2 || block.channelCount != 2) return
         wasActive = true
         if (currentCutoffHz != targetCutoffHz) {
             currentCutoffHz += (targetCutoffHz - currentCutoffHz) * 0.05f
@@ -81,7 +81,8 @@ class CrossfeedProcessor {
         val smooth = smoothCoef
         val a = lpCoef
         val samples = block.samples
-        val frames = block.frameCount
+        val frames = minOf(block.frameCount, samples.size / 2)
+        if (frames <= 0) return
         var f = feed
         var left = lpL
         var right = lpR

@@ -1461,15 +1461,25 @@ object AppSettings {
         convolverIrPath.value = prefs.getString(KEY_CONVOLVER_IR_PATH, "") ?: ""
         convolverMix.value = prefs.getFloat(KEY_CONVOLVER_MIX, ConvolverSettings.DEFAULT_MIX_PERCENT)
             .coerceIn(ConvolverSettings.MIN_MIX_PERCENT, ConvolverSettings.MAX_MIX_PERCENT)
-        equalizerEnabled.value = prefs.getBoolean(KEY_EQ_ENABLED, false)
+        // Old or damaged preference values must never stop the app loading:
+        // every read falls back to its default and every value is clamped.
+        equalizerEnabled.value = runCatching { prefs.getBoolean(KEY_EQ_ENABLED, false) }.getOrDefault(false)
         equalizerMode.value = runCatching {
             EqualizerMode.valueOf(prefs.getString(KEY_EQ_MODE, null) ?: EqualizerMode.DYNAMIC.name)
         }.getOrDefault(EqualizerMode.DYNAMIC)
-        equalizerToneX.value = prefs.getInt(KEY_EQ_TONE_X, 0).coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
-        equalizerToneY.value = prefs.getInt(KEY_EQ_TONE_Y, 0).coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
-        equalizerFocused.value = prefs.getBoolean(KEY_EQ_FOCUSED, false)
-        equalizerBalance.value = prefs.getFloat(KEY_EQ_BALANCE, 0f).coerceIn(-1f, 1f)
-        equalizerBands.value = readEqualizerBands()
+        equalizerToneX.value = runCatching { prefs.getInt(KEY_EQ_TONE_X, 0) }
+            .getOrDefault(0)
+            .coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
+        equalizerToneY.value = runCatching { prefs.getInt(KEY_EQ_TONE_Y, 0) }
+            .getOrDefault(0)
+            .coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
+        equalizerFocused.value = runCatching { prefs.getBoolean(KEY_EQ_FOCUSED, false) }.getOrDefault(false)
+        equalizerBalance.value = runCatching { prefs.getFloat(KEY_EQ_BALANCE, 0f) }
+            .getOrDefault(0f)
+            .takeIf { it.isFinite() }
+            ?.coerceIn(-1f, 1f)
+            ?: 0f
+        equalizerBands.value = runCatching { readEqualizerBands() }.getOrDefault(EqualizerPreset.FLAT.bands)
         equalizerPreset.value = EqualizerPreset.matching(equalizerBands.value)
         playbackSpeed.value = prefs.getFloat(KEY_SPEED, 1.0f)
         karaokeMix.value = com.music.bitchord.ui.player.KaraokeMix(
@@ -2072,15 +2082,25 @@ object AppSettings {
         setEqualizerBands(preset.bands)
     }
 
-    private fun readEqualizerBands(): List<Float> {
-        val stored = prefs.getString(KEY_EQ_BANDS, null)
-            ?.split(",")
-            ?.mapNotNull { it.trim().toFloatOrNull() }
-            .orEmpty()
-        // Padded rather than rejected: a backup written by a build with a
-        // different number of bands should restore the ones it does have.
-        return List(EqLayout.MANUAL_COUNT) {
-            stored.getOrElse(it) { 0f }.coerceIn(-EqLayout.MANUAL_RANGE_DB, EqLayout.MANUAL_RANGE_DB)
+    private fun readEqualizerBands(): List<Float> =
+        parseEqualizerBands(runCatching { prefs.getString(KEY_EQ_BANDS, null) }.getOrNull())
+
+    /**
+     * Parses the saved CSV of legacy fixed-slot EQ gains into
+     * [EqLayout.MANUAL_COUNT] values. Missing, empty, malformed, non-finite
+     * ("NaN", "Infinity") or out-of-range entries become 0 dB / the clamp —
+     * this never throws and never shifts a malformed token into another
+     * band's slot.
+     */
+    internal fun parseEqualizerBands(stored: String?): List<Float> {
+        val tokens = stored?.split(",").orEmpty()
+        return List(EqLayout.MANUAL_COUNT) { index ->
+            val value = tokens.getOrNull(index)?.trim()?.toFloatOrNull()
+            if (value != null && value.isFinite()) {
+                value.coerceIn(-EqLayout.MANUAL_RANGE_DB, EqLayout.MANUAL_RANGE_DB)
+            } else {
+                0f
+            }
         }
     }
 

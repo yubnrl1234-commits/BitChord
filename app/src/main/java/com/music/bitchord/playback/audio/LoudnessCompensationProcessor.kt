@@ -121,7 +121,8 @@ class LoudnessCompensationProcessor {
         val b0L = lb0; val b1L = lb1; val b2L = lb2; val a1L = la1; val a2L = la2
         val b0H = hb0; val b1H = hb1; val b2H = hb2; val a1H = ha1; val a2H = ha2
         var i = 0
-        val framesEnd = frames
+        val framesEnd = minOf(frames, samples.size / channels)
+        if (framesEnd <= 0) return
         var f = 0
         while (f < framesEnd) {
             var c = 0

@@ -489,6 +489,9 @@ class MainActivity : AppCompatActivity() {
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
         setContent {
+            // A crash report from the previous run (debug and release) overlays
+            // everything as soon as it is read from disk.
+            com.music.bitchord.crash.CrashReportGate()
             // The entrance is the first thing drawn, before the app's own screen
             // composes. Composed together, the first frame waited for the whole
             // of BitChordApp and the clip lost its opening second; drawn alone,

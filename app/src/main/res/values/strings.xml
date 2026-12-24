@@ -1953,4 +1953,12 @@
     <string name="chat_unavailable_closed">Chat isn\'t available on this server.</string>
     <string name="chat_unread_badge">%1$d unread</string>
     <string name="listen_together_chat_err_encryption_unavailable">This server does not support encrypted chat.</string>
+    <string name="crash_report_title" translatable="false">Last crash report</string>
+    <string name="crash_report_section_crash" translatable="false">Last crash</string>
+    <string name="crash_report_section_exit" translatable="false">System exit reason</string>
+    <string name="crash_report_section_non_fatal" translatable="false">Non-fatal errors</string>
+    <string name="crash_report_copy" translatable="false">Copy</string>
+    <string name="crash_report_share" translatable="false">Share</string>
+    <string name="crash_report_dismiss" translatable="false">Dismiss</string>
+    <string name="crash_report_copied" translatable="false">Copied</string>
 </resources>

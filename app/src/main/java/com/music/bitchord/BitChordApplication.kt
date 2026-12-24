@@ -70,7 +70,14 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     @OptIn(UnstableApi::class)
     @kotlin.OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate() {
+        // Very first statement: capture any crash that happens during startup
+        // (including in content providers and the code below) so the next
+        // launch can show it. Self-contained and never throws.
+        com.music.bitchord.crash.CrashReporter.install(this)
         super.onCreate()
+        // On API 30+, also pick up the system's exit reason for the previous
+        // process when it was a crash, native crash or ANR.
+        com.music.bitchord.crash.CrashReporter.captureExitReasonsAsync(this)
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()

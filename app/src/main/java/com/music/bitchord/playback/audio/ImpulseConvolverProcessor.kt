@@ -38,6 +38,16 @@ class ImpulseConvolverProcessor(
     private val retired = ArrayList<ConvolverBackend>()
     private var wasActive: Boolean = false
 
+    /** Non-fatal failures of the convolver (IR read, native backend); never throws. */
+    var onError: ((Throwable) -> Unit)? = null
+
+    private fun report(error: Throwable) {
+        try {
+            onError?.invoke(error)
+        } catch (_: Throwable) {
+        }
+    }
+
     val isActive: Boolean
         get() = settings.isActive && channelCount == 2 && (backend?.irFrames ?: 0) > 0
 
@@ -65,7 +75,13 @@ class ImpulseConvolverProcessor(
             return
         }
         loadedPath = path
-        loadedBytes = runCatching { File(path).readBytes() }.getOrNull()
+        loadedBytes = try {
+            File(path).readBytes()
+        } catch (t: Throwable) {
+            // Missing or unreadable IR: leave the stage disabled and report it.
+            report(t)
+            null
+        }
         rebuildBackend()
     }
 
@@ -88,7 +104,7 @@ class ImpulseConvolverProcessor(
             }
             return
         }
-        val frames = block.frameCount
+        val frames = minOf(block.frameCount, block.samples.size / 2)
         if (frames <= 0) return
         wasActive = true
         current.process(block.samples, 0, frames, s.normalizedMix)
@@ -125,17 +141,28 @@ class ImpulseConvolverProcessor(
         }
         val bytes = loadedBytes
         if (channelCount != 2 || bytes == null) return
-        val created = runCatching { backendFactory(sampleRate) }.getOrNull() ?: return
+        val created = try {
+            backendFactory(sampleRate)
+        } catch (t: Throwable) {
+            // Missing native library or backend failure: stay disabled.
+            report(t)
+            null
+        } ?: return
         if (!created.isValid) {
             runCatching { created.close() }
             return
         }
-        val frames = runCatching { created.loadWavIr(bytes, sampleRate) }.getOrDefault(0)
+        val frames = try {
+            created.loadWavIr(bytes, sampleRate)
+        } catch (t: Throwable) {
+            report(t)
+            0
+        }
         if (frames <= 0) {
             runCatching { created.close() }
             return
         }
-        created.setYaw(yaw)
+        runCatching { created.setYaw(yaw) }
         backend = created
     }
 

@@ -12,7 +12,13 @@ package com.music.bitchord.playback.audio.convolver
 class ImpulseConvolverRenderer(val sampleRate: Int) : ConvolverBackend {
 
     @Volatile
-    private var handle: Long = if (available && sampleRate > 0) nativeCreate(sampleRate) else 0L
+    private var handle: Long = try {
+        if (available && sampleRate > 0) nativeCreate(sampleRate) else 0L
+    } catch (_: Throwable) {
+        // Linked library without the expected symbol (ABI/version mismatch):
+        // report unavailable instead of crashing.
+        0L
+    }
 
     override val isValid: Boolean
         get() = handle != 0L
@@ -20,53 +26,65 @@ class ImpulseConvolverRenderer(val sampleRate: Int) : ConvolverBackend {
     override val latencyFrames: Int
         get() {
             val h = handle
-            return if (h != 0L) nativeLatencyFrames(h) else 0
+            return if (h != 0L) try { nativeLatencyFrames(h) } catch (_: Throwable) { 0 } else 0
         }
 
     override val irFrames: Int
         get() {
             val h = handle
-            return if (h != 0L) nativeIrFrames(h) else 0
+            return if (h != 0L) try { nativeIrFrames(h) } catch (_: Throwable) { 0 } else 0
         }
 
     override fun loadWavIr(wav: ByteArray, sampleRate: Int): Int {
         val h = handle
         if (h == 0L || wav.isEmpty() || sampleRate != this.sampleRate) return 0
-        return nativeLoadWav(h, wav, sampleRate)
+        return try {
+            nativeLoadWav(h, wav, sampleRate)
+        } catch (_: Throwable) {
+            0
+        }
     }
 
     /** Reserved yaw hook for a future HRIR renderer; no audio effect today. */
     override fun setYaw(degrees: Float) {
         val h = handle
-        if (h != 0L) nativeSetYaw(h, degrees)
+        if (h != 0L) try { nativeSetYaw(h, degrees) } catch (_: Throwable) { }
     }
 
     override val yawDegrees: Float
         get() {
             val h = handle
-            return if (h != 0L) nativeYaw(h) else 0f
+            return if (h != 0L) try { nativeYaw(h) } catch (_: Throwable) { 0f } else 0f
         }
 
     override fun process(interleaved: FloatArray, offsetFrames: Int, frames: Int, mix: Float) {
         val h = handle
         if (h == 0L || frames <= 0) return
-        nativeProcess(h, interleaved, offsetFrames, frames, mix)
+        if (offsetFrames < 0 || offsetFrames + frames > interleaved.size / 2) return
+        try {
+            nativeProcess(h, interleaved, offsetFrames, frames, mix)
+        } catch (_: Throwable) {
+            // The native stage failed: stop using it. The processor's
+            // process() checks `isValid` through its cached backend, so a
+            // failed call leaves the samples untouched.
+            handle = 0L
+        }
     }
 
     override fun flush() {
         val h = handle
-        if (h != 0L) nativeClear(h)
+        if (h != 0L) try { nativeClear(h) } catch (_: Throwable) { }
     }
 
     override fun reset() {
         val h = handle
-        if (h != 0L) nativeClear(h)
+        if (h != 0L) try { nativeClear(h) } catch (_: Throwable) { }
     }
 
     override fun close() {
         val h = handle
         handle = 0L
-        if (h != 0L) nativeDestroy(h)
+        if (h != 0L) try { nativeDestroy(h) } catch (_: Throwable) { }
     }
 
     companion object {

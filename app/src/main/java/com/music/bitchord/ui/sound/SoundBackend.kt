@@ -19,6 +19,7 @@ import com.music.bitchord.playback.engine.AudioEngineState
 import com.music.bitchord.playback.engine.AutoEqProfileSummary
 import com.music.bitchord.playback.dsp.DspStatusBus
 import java.io.File
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -91,7 +92,11 @@ interface SoundIrRepository {
 /** Production backend: AppSettings, AudioEngineBus, DspStatusBus and the permission check. */
 class AndroidSoundBackend(context: Context) : SoundBackend {
     private val app = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, error ->
+            com.music.bitchord.crash.CrashReporter.nonFatal("sound_screen", error)
+        },
+    )
     private val _controls = MutableStateFlow(readControls())
 
     override val engineState: StateFlow<AudioEngineState> = AudioEngineBus.state

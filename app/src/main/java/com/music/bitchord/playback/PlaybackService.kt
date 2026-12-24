@@ -855,9 +855,44 @@ class PlaybackService : MediaLibraryService() {
     private val analysisTapB = AnalysisTap()
     @Volatile private var dspChainA: DspChain? = null
     @Volatile private var dspChainB: DspChain? = null
-    private val engineController: AudioEngineController by lazy { buildEngineController() }
+    /**
+     * Builds the engine on first use. A construction failure disables the
+     * engine (the audio path stays at its pre-engine behaviour) and is
+     * recorded as a non-fatal error instead of taking the service down.
+     */
+    private val engineControllerOrNull: AudioEngineController? by lazy {
+        try {
+            buildEngineController()
+        } catch (t: Throwable) {
+            engineDisabled = true
+            com.music.bitchord.crash.CrashReporter.nonFatal("engine_controller", t)
+            null
+        }
+    }
+
+    @Volatile private var engineDisabled = false
+
+    /** Every controller call goes through here so one failure cannot crash the service. */
+    private inline fun withEngine(block: (AudioEngineController) -> Unit) {
+        val controller = engineControllerOrNull ?: return
+        if (engineDisabled) return
+        try {
+            block(controller)
+        } catch (t: Throwable) {
+            engineDisabled = true
+            com.music.bitchord.crash.CrashReporter.nonFatal("engine_controller", t)
+            runCatching {
+                AudioEngineBus.detach(controller)
+                controller.close()
+            }
+        }
+    }
+
     private val engineDeviceTracker: ActiveDeviceTracker by lazy {
-        ActiveDeviceTracker(scope) {
+        ActiveDeviceTracker(
+            scope = scope,
+            onError = { error -> com.music.bitchord.crash.CrashReporter.nonFatal("device_identity", error) },
+        ) {
             resolveActiveOutputDevice()?.let { DeviceIdentityFactory.fromAudioDeviceInfo(it) }
         }
     }
@@ -1477,8 +1512,8 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
 
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) engineController.onTrackEnded(1f)
-            engineController.onTrackChanged()
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) withEngine { it.onTrackEnded(1f) }
+            withEngine { it.onTrackChanged() }
 
             // A skip someone asked for: a headset button, the notification or
             // the watch (an in-app press has already buzzed, and the gate in
@@ -1562,7 +1597,7 @@ class PlaybackService : MediaLibraryService() {
             // session is currently pointed at.
             val exoPlayer = player ?: return
             if (state == Player.STATE_ENDED) {
-                engineController.onTrackEnded(1f)
+                withEngine { it.onTrackEnded(1f) }
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
                 // track out. Without this its history entry keeps whatever
@@ -2332,15 +2367,15 @@ class PlaybackService : MediaLibraryService() {
             ?.mapTo(connectedBluetoothSinks) { it.id }
         audioManager?.registerAudioDeviceCallback(outputDeviceCallback, null)
         applyOutputRoute()
-        engineController.start()
+        withEngine { it.start() }
         syncAnalysisTapState()
         scope.launch {
             engineDeviceTracker.activeDevice.collect { identity ->
-                engineController.onActiveDeviceChanged(identity)
+                withEngine { it.onActiveDeviceChanged(identity) }
             }
         }
         engineDeviceTracker.refreshNow()
-        engineController.refreshRuntime()
+        withEngine { it.refreshRuntime() }
 
         AppSettings.audioSessionId.value = exoPlayer.audioSessionId
         applySettings(exoPlayer)
@@ -2879,7 +2914,7 @@ class PlaybackService : MediaLibraryService() {
             val previous = intent.getIntExtra(EXTRA_PREV_VOLUME_STREAM_VALUE, -1)
             val current = intent.getIntExtra(EXTRA_VOLUME_STREAM_VALUE, -1)
             if (previous < 0 || current < 0 || current >= previous) return
-            engineController.onOutputVolumeChanged(previous.toFloat(), current.toFloat())
+            withEngine { it.onOutputVolumeChanged(previous.toFloat(), current.toFloat()) }
         }
     }
 
@@ -8555,6 +8590,9 @@ class PlaybackService : MediaLibraryService() {
             // the whole session, while the transition filter belongs to
             // one handoff and has to have the last word on it.
             val dspChain = DspChain(spatial, equalizer, transition, loudness, karaoke, analysis)
+            dspChain.onError = { id, error ->
+                com.music.bitchord.crash.CrashReporter.nonFatal("stage_$id", error)
+            }
             if (spatial === spatialAudioProcessorA) dspChainA = dspChain else dspChainB = dspChain
             applyDspSettings()
             val precision = PrecisionAudioSink(
@@ -8976,7 +9014,7 @@ class PlaybackService : MediaLibraryService() {
                 available = now
                 val previous = previousDacLevel
                 if (previous != null && level != null && level < previous) {
-                    engineController.onOutputVolumeChanged(previous, level)
+                    withEngine { it.onOutputVolumeChanged(previous, level) }
                 }
                 previousDacLevel = level
                 applyDspSettings()
@@ -9076,21 +9114,21 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             AudioOutputStatus.current.collect {
                 applyDspSettings()
-                engineController.refreshRuntime()
+                withEngine { it.refreshRuntime() }
                 syncAnalysisTapState()
             }
         }
         scope.launch {
             AppSettings.bitPerfectMode.collect {
                 applyDspSettings()
-                engineController.refreshRuntime()
+                withEngine { it.refreshRuntime() }
                 syncAnalysisTapState()
             }
         }
         scope.launch {
             AppSettings.spatialAudio.collect {
                 applyDspSettings()
-                engineController.refreshRuntime()
+                withEngine { it.refreshRuntime() }
             }
         }
         scope.launch {
@@ -9120,7 +9158,7 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             AppSettings.outputPcmMode.collect {
                 applyDspSettings()
-                engineController.refreshRuntime()
+                withEngine { it.refreshRuntime() }
             }
         }
     }
@@ -9149,9 +9187,9 @@ class PlaybackService : MediaLibraryService() {
             EqualizerMode.MANUAL -> manualCurve(AppSettings.equalizerBands.value)
         }
         val balance = AppSettings.equalizerBalance.value
-        engineController.setUserEq(enabled, curve, balance)
+        withEngine { it.setUserEq(enabled, curve, balance) }
         if (enabled && AppSettings.equalizerMode.value == EqualizerMode.MANUAL) {
-            engineController.onManualEqChanged(AppSettings.equalizerBands.value)
+            withEngine { it.onManualEqChanged(AppSettings.equalizerBands.value) }
         }
     }
 
@@ -9159,18 +9197,21 @@ class PlaybackService : MediaLibraryService() {
         val controller = AudioEngineController(
             scope = scope,
             prefs = SharedPrefsEngineStore(this),
-            tasteRepository = DeviceTasteRepository(filesDir),
+            tasteRepository = DeviceTasteRepository(
+                filesDir,
+                onError = { error -> com.music.bitchord.crash.CrashReporter.nonFatal("taste_learner", error) },
+            ),
             catalogLoader = { AutoEqCatalog.load(applicationContext) },
             runtimeProbe = { EngineRuntimeProbes(pcm = probePcmOutput(), spatial = probeSpatialOutput()) },
             activeTapProvider = { activeAnalysisTap() },
+            // ExoPlayer throws IllegalStateException when any getter runs off
+            // the main thread, so control work (and therefore this provider)
+            // must stay on Main. See controlDispatcher below.
             isPlayingProvider = { player?.isPlaying == true },
             onBypassChanged = { syncAnalysisTapState() },
-            // ExoPlayer throws IllegalStateException when any getter runs off
-            // the main thread (Media3 verifyApplicationThread), so all control
-            // work, including the 2 s ticker that reads player.isPlaying, must
-            // run on Main. Disk work stays on IO.
             controlDispatcher = Dispatchers.Main.immediate,
             ioDispatcher = Dispatchers.IO,
+            onError = { feature, error -> com.music.bitchord.crash.CrashReporter.nonFatal(feature, error) },
         )
         controller.attachTuningApplier { enabled, curve, balance ->
             equalizerProcessorA.setTuning(enabled, curve, balance)
@@ -9282,13 +9323,20 @@ class PlaybackService : MediaLibraryService() {
         )
         val musicVol = musicStreamVolumeFraction()
         val playerVol = (player?.volume ?: 1f).coerceIn(0f, 1f)
-        dspChainA?.applySettings(settings, musicVol, playerVol)
-        dspChainB?.applySettings(settings, musicVol, playerVol)
+        runCatching { dspChainA?.applySettings(settings, musicVol, playerVol) }
+            .onFailure { com.music.bitchord.crash.CrashReporter.nonFatal("dsp_chain", it) }
+        runCatching { dspChainB?.applySettings(settings, musicVol, playerVol) }
+            .onFailure { com.music.bitchord.crash.CrashReporter.nonFatal("dsp_chain", it) }
         val chain = dspChainA ?: dspChainB
         val routeHint = AudioRouting.canUsuallyReproduceSubBass(status.routeKind)
-        DspStatusBus.publish(
+        val snapshot = try {
             chain?.statusSnapshot(bypassReason, routeHint)
-                ?: DspStatus(bypassReason = bypassReason, subBassRouteHint = routeHint),
+        } catch (t: Throwable) {
+            com.music.bitchord.crash.CrashReporter.nonFatal("dsp_chain", t)
+            null
+        }
+        DspStatusBus.publish(
+            snapshot ?: DspStatus(bypassReason = bypassReason, subBassRouteHint = routeHint),
         )
     }
 
@@ -9847,8 +9895,10 @@ class PlaybackService : MediaLibraryService() {
         bluetoothTracker.stop()
         audioManager?.unregisterAudioDeviceCallback(outputDeviceCallback)
         engineDeviceTracker.cancel()
-        runCatching { engineController.close() }
-        AudioEngineBus.detach(engineController)
+        engineControllerOrNull?.let { controller ->
+            runCatching { controller.close() }
+            AudioEngineBus.detach(controller)
+        }
         partySync?.stop()
         partySync = null
         player?.let {

@@ -68,37 +68,84 @@ class DspChain(
     var settings: DspSettings = DspSettings.DEFAULT
         private set
 
+    /** Stages that failed once and stay bypassed; the audio path is then pre-engine. */
+    private val failed = BooleanArray(stages.size)
+
+    /** Non-fatal stage failures; never throws. Set by the service to the crash reporter. */
+    var onError: ((String, Throwable) -> Unit)? = null
+
+    init {
+        // A convolver failure (missing native library, bad IR) is reported,
+        // never thrown into the chain. A missing native library disables the
+        // stage for good; the status then reports it as "unavailable".
+        convolver.onError = { error ->
+            if (error is LinkageError) {
+                failed[stages.indexOf(convolverStage)] = true
+            }
+            reportStage(convolverStage.id, error)
+        }
+    }
+
+    private fun reportStage(id: String, error: Throwable) {
+        try {
+            onError?.invoke(id, error)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private inline fun guardStage(index: Int, block: () -> Unit) {
+        if (failed[index]) return
+        try {
+            block()
+        } catch (t: Throwable) {
+            failed[index] = true
+            reportStage(stages[index].id, t)
+        }
+    }
+
     /** Applies one immutable snapshot to this chain's stages (control side). */
     fun applySettings(value: DspSettings, musicStreamVolume: Float = 1f, playerVolume: Float = 1f) {
         val active = if (value.bypassAll) DspSettings.DEFAULT else value
         val stereoBypass = value.bypassStereoOnly
         val crossfeedOn = !stereoBypass && active.crossfeed.isActive
-        loudnessCompensation.applySettings(active.loudnessCompensation)
-        loudnessCompensation.setPlaybackLevels(musicStreamVolume, playerVolume)
-        transientDesigner.applySettings(
-            if (stereoBypass) active.transientDesigner.copy(enabled = false) else active.transientDesigner,
-        )
-        subHarmonic.applySettings(
-            if (stereoBypass) active.subHarmonic.copy(enabled = false) else active.subHarmonic,
-        )
-        analogWarmth.applySettings(
-            if (stereoBypass) active.analogWarmth.copy(enabled = false) else active.analogWarmth,
-        )
-        crossfeed.applySettings(
-            if (stereoBypass) active.crossfeed.copy(enabled = false) else active.crossfeed,
-        )
-        convolver.applySettings(
-            if (stereoBypass) active.convolver.copy(enabled = false) else active.convolver,
-        )
+        guardStage(3) { loudnessCompensation.applySettings(active.loudnessCompensation) }
+        guardStage(3) { loudnessCompensation.setPlaybackLevels(musicStreamVolume, playerVolume) }
+        guardStage(4) {
+            transientDesigner.applySettings(
+                if (stereoBypass) active.transientDesigner.copy(enabled = false) else active.transientDesigner,
+            )
+        }
+        guardStage(5) {
+            subHarmonic.applySettings(
+                if (stereoBypass) active.subHarmonic.copy(enabled = false) else active.subHarmonic,
+            )
+        }
+        guardStage(6) {
+            analogWarmth.applySettings(
+                if (stereoBypass) active.analogWarmth.copy(enabled = false) else active.analogWarmth,
+            )
+        }
+        guardStage(9) {
+            crossfeed.applySettings(
+                if (stereoBypass) active.crossfeed.copy(enabled = false) else active.crossfeed,
+            )
+        }
+        guardStage(7) {
+            convolver.applySettings(
+                if (stereoBypass) active.convolver.copy(enabled = false) else active.convolver,
+            )
+        }
         // Widener and BS2B crossfeed are mutually exclusive; crossfeed wins.
-        spatial.enabled = active.widenerEnabled && !crossfeedOn && !stereoBypass
+        guardStage(8) { spatial.enabled = active.widenerEnabled && !crossfeedOn && !stereoBypass }
         settings = value
     }
 
     override fun configure(sampleRate: Int, channelCount: Int) {
         this.currentSampleRate = sampleRate
         this.currentChannelCount = channelCount
-        for (i in stages.indices) stages[i].configure(sampleRate, channelCount)
+        // A format change re-configures every healthy stage; a stage that
+        // throws is marked failed and skipped instead of throwing again.
+        for (i in stages.indices) guardStage(i) { stages[i].configure(sampleRate, channelCount) }
     }
 
     /** A new track has begun gaplessly on this sink; see [LoudnessProcessor.onStreamBoundary]. */
@@ -111,24 +158,32 @@ class DspChain(
         if (block.frameCount == 0) return
 
         for (i in stages.indices) {
+            if (failed[i]) continue
             val stage = stages[i]
-            if (stage === loudnessStage) {
-                // Evaluate after the shaping stages have processed this block:
-                // equalizer/transition flags can change during their processing.
-                loudness.holdLimiter = dspNeedsLimiter(
-                    equalizerShaping = equalizer.isShaping,
-                    spatialEnabled = spatial.enabled,
-                    transitionFiltering = transition.isFiltering,
-                    echoEngaged = transition.isEchoing,
-                    loudnessCompensationActive = loudnessCompensation.isActive,
-                    transientActive = transientDesigner.isActive,
-                    subHarmonicActive = subHarmonic.isActive,
-                    warmthActive = analogWarmth.isActive,
-                    convolverActive = convolver.isActive,
-                    crossfeedActive = crossfeed.isActive,
-                )
+            try {
+                if (stage === loudnessStage) {
+                    // Evaluate after the shaping stages have processed this block:
+                    // equalizer/transition flags can change during their processing.
+                    loudness.holdLimiter = dspNeedsLimiter(
+                        equalizerShaping = equalizer.isShaping,
+                        spatialEnabled = spatial.enabled,
+                        transitionFiltering = transition.isFiltering,
+                        echoEngaged = transition.isEchoing,
+                        loudnessCompensationActive = loudnessCompensation.isActive,
+                        transientActive = transientDesigner.isActive,
+                        subHarmonicActive = subHarmonic.isActive,
+                        warmthActive = analogWarmth.isActive,
+                        convolverActive = convolver.isActive,
+                        crossfeedActive = crossfeed.isActive,
+                    )
+                }
+                stage.process(block)
+            } catch (t: Throwable) {
+                // A failing stage is switched off for good; every other stage
+                // and the untouched audio path continue.
+                failed[i] = true
+                reportStage(stage.id, t)
             }
-            stage.process(block)
         }
     }
 
@@ -136,6 +191,7 @@ class DspChain(
     val isActive: Boolean
         get() {
             for (i in stages.indices) {
+                if (failed[i]) continue
                 val stage = stages[i]
                 if (stage.altersSignal && stage.isActive) return true
             }
@@ -145,7 +201,7 @@ class DspChain(
     val totalLatencyFrames: Int
         get() {
             var sum = 0
-            for (i in stages.indices) sum += stages[i].latencyFrames
+            for (i in stages.indices) if (!failed[i]) sum += stages[i].latencyFrames
             return sum
         }
 
@@ -157,11 +213,12 @@ class DspChain(
         var anyActive = false
         for (i in stages.indices) {
             val stage = stages[i]
-            val active = !bypassAll && stage.isActive
+            val active = !bypassAll && !failed[i] && stage.isActive
             if (stage.altersSignal && active) anyActive = true
-            latency += stage.latencyFrames
+            if (!failed[i]) latency += stage.latencyFrames
             val stageReason = when {
                 bypassReason != null -> bypassReason
+                failed[i] -> "unavailable"
                 stage.stereoOnly && unsupported && requestedActive(stage.id) -> "unsupported format"
                 else -> null
             }
@@ -170,7 +227,7 @@ class DspChain(
                     id = stage.id,
                     active = active,
                     bypassed = !active,
-                    latencyFrames = stage.latencyFrames,
+                    latencyFrames = if (failed[i]) 0 else stage.latencyFrames,
                     bypassReason = if (!active) stageReason else null,
                 ),
             )
@@ -198,11 +255,11 @@ class DspChain(
 
     @Suppress("DEPRECATION")
     override fun flush() {
-        for (i in stages.indices) stages[i].flush()
+        for (i in stages.indices) guardStage(i) { stages[i].flush() }
     }
 
     override fun reset() {
-        for (i in stages.indices) stages[i].reset()
+        for (i in stages.indices) guardStage(i) { stages[i].reset() }
     }
 
     // ---- Stage adapters ----------------------------------------------------

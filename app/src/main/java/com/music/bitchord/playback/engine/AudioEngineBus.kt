@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.engine
 
+import com.music.bitchord.crash.CrashReporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,25 +39,40 @@ object AudioEngineBus {
         this.controller = null
     }
 
+    private inline fun withController(block: (AudioEngineController) -> Unit) {
+        val current = controller ?: return
+        try {
+            block(current)
+        } catch (t: Throwable) {
+            // A UI intent must never take the screen down; leave the engine as is.
+            CrashReporter.nonFatal("engine_controller", t)
+        }
+    }
+
     fun setAutoEqEnabled(enabled: Boolean) {
-        controller?.setAutoEqEnabled(enabled)
+        withController { it.setAutoEqEnabled(enabled) }
     }
 
     fun setAutoStrength(percent: Float) {
-        controller?.setAutoStrength(percent)
+        withController { it.setAutoStrength(percent) }
     }
 
     fun pickAutoEqProfile(profileId: String?) {
-        controller?.pickAutoEqProfile(profileId)
+        withController { it.pickAutoEqProfile(profileId) }
     }
 
     fun setLearnedTasteEnabled(enabled: Boolean) {
-        controller?.setLearnedTasteEnabled(enabled)
+        withController { it.setLearnedTasteEnabled(enabled) }
     }
 
     fun resetDeviceProfile(deviceKey: String) {
-        controller?.resetDeviceProfile(deviceKey)
+        withController { it.resetDeviceProfile(deviceKey) }
     }
 
-    fun listDeviceProfiles(): List<AutoEqProfileSummary> = controller?.listDeviceProfiles().orEmpty()
+    fun listDeviceProfiles(): List<AutoEqProfileSummary> = try {
+        controller?.listDeviceProfiles().orEmpty()
+    } catch (t: Throwable) {
+        CrashReporter.nonFatal("autoeq_catalog", t)
+        emptyList()
+    }
 }

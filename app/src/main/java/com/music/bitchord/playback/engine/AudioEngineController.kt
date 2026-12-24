@@ -46,6 +46,8 @@ class AudioEngineController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val glideSteps: Int = DEFAULT_GLIDE_STEPS,
     private val glideStepMs: Long = DEFAULT_GLIDE_STEP_MS,
+    /** Receives non-fatal failures of optional engine features (never throws into the controller). */
+    private val onError: (String, Throwable) -> Unit = { _, _ -> },
     val trackContext: TrackContextProvider = TrackContextProvider.NONE,
 ) {
     private val _state = MutableStateFlow(AudioEngineState())
@@ -86,6 +88,30 @@ class AudioEngineController(
     private var tickerJob: Job? = null
     private var glideJob: Job? = null
     private var lastBypassNotified: Boolean? = null
+    private var tonalDisabled = false
+    private var tickerDisabled = false
+    private var tuningDisabled = false
+    private var runtimeDisabled = false
+
+    private fun report(feature: String, error: Throwable) {
+        try {
+            onError(feature, error)
+        } catch (_: Throwable) {
+            // Diagnostics must never throw back into the engine.
+        }
+    }
+
+    /** AutoEQ matching failure leaves AutoEQ off instead of taking the controller down. */
+    private fun safeRefreshMatch() {
+        try {
+            refreshMatchForActiveDevice()
+        } catch (t: Throwable) {
+            report("autoeq", t)
+            baselineProfile = null
+            baselineBands = emptyList()
+            autoMatch = AutoEqMatchState()
+        }
+    }
 
     // ---- Lifecycle ---------------------------------------------------------
 
@@ -100,16 +126,34 @@ class AudioEngineController(
         started = true
         if (catalog == null && catalogLoader != null) {
             catalogJob = scope.launch(ioDispatcher) {
-                val loaded = runCatching { catalogLoader.invoke() }.getOrNull()
-                withContext(controlDispatcher) {
-                    catalog = loaded
-                    refreshMatchForActiveDevice()
-                    recomputeTuning()
-                    publishState()
+                val loaded = try {
+                    catalogLoader.invoke()
+                } catch (t: Throwable) {
+                    report("autoeq_catalog", t)
+                    null
+                }
+                try {
+                    withContext(controlDispatcher) {
+                        catalog = loaded
+                        safeRefreshMatch()
+                        recomputeTuning()
+                        publishState()
+                    }
+                } catch (t: Throwable) {
+                    // Catalogue parsing/matching failed: leave AutoEQ disabled.
+                    report("autoeq", t)
+                    catalog = null
+                    baselineProfile = null
+                    baselineBands = emptyList()
+                    autoMatch = AutoEqMatchState()
+                    try {
+                        publishState()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
-        refreshMatchForActiveDevice()
+        safeRefreshMatch()
         refreshRuntime()
         startTicker()
     }
@@ -140,20 +184,38 @@ class AudioEngineController(
         glideJob?.cancel()
 
         val key = identity?.deviceKey
-        currentModel = key?.let { tasteRegistry.modelFor(it) }
-        refreshMatchForActiveDevice()
+        currentModel = key?.let {
+            try {
+                tasteRegistry.modelFor(it)
+            } catch (t: Throwable) {
+                report("taste_learner", t)
+                null
+            }
+        }
+        safeRefreshMatch()
         recomputeTuning()
         publishState()
 
         if (key != null && tasteRepository != null && currentModel != null) {
             scope.launch(ioDispatcher) {
-                val loaded = runCatching { tasteRepository.load(key) }.getOrNull()
-                withContext(controlDispatcher) {
-                    if (activeIdentity?.deviceKey == key && loaded != null) {
-                        currentModel?.restore(loaded)
-                        recomputeTuning()
-                        publishState()
+                val loaded = try {
+                    tasteRepository.load(key)
+                } catch (t: Throwable) {
+                    report("taste_learner", t)
+                    null
+                }
+                try {
+                    withContext(controlDispatcher) {
+                        if (activeIdentity?.deviceKey == key && loaded != null) {
+                            currentModel?.restore(loaded)
+                            recomputeTuning()
+                            publishState()
+                        }
                     }
+                } catch (t: Throwable) {
+                    // A corrupt or incompatible learner state leaves the learner off.
+                    report("taste_learner", t)
+                    currentModel?.reset()
                 }
             }
         }
@@ -177,7 +239,12 @@ class AudioEngineController(
         lastManualBands = bandsDb.toList()
         userEqTouchedThisTrack = true
         val model = currentModel ?: return
-        model.onManualEqChange(lastTonalVector, manualBandsToOctaveOffsets(bandsDb))
+        try {
+            model.onManualEqChange(lastTonalVector, manualBandsToOctaveOffsets(bandsDb))
+        } catch (t: Throwable) {
+            report("taste_learner", t)
+            return
+        }
         recomputeTuning()
         persistTasteDebounced()
         publishState()
@@ -203,7 +270,12 @@ class AudioEngineController(
         if (bypassed) return
         if (fractionPlayed < TRACK_COMPLETE_FRACTION || userEqTouchedThisTrack) return
         val model = currentModel ?: return
-        model.onTrackCompleted(lastTonalVector)
+        try {
+            model.onTrackCompleted(lastTonalVector)
+        } catch (t: Throwable) {
+            report("taste_learner", t)
+            return
+        }
         recomputeTuning()
         persistTasteDebounced()
         publishState()
@@ -214,7 +286,13 @@ class AudioEngineController(
         if (bypassed) return
         if (newVolume >= previousVolume) return
         val model = currentModel ?: return
-        if (model.onVolumeDrop(clockMs(), lastTonalVector)) {
+        val changed = try {
+            model.onVolumeDrop(clockMs(), lastTonalVector)
+        } catch (t: Throwable) {
+            report("taste_learner", t)
+            false
+        }
+        if (changed) {
             recomputeTuning()
             persistTasteDebounced()
             publishState()
@@ -228,13 +306,17 @@ class AudioEngineController(
             prefs.setAutoEqEnabled(enabled)
             if (!enabled) {
                 // Explicitly turning Auto-EQ off decays learned intensity.
-                currentModel?.onAutoEqDisabled()
+                try {
+                    currentModel?.onAutoEqDisabled()
+                } catch (t: Throwable) {
+                    report("taste_learner", t)
+                }
                 persistTasteDebounced()
                 policy.reset()
                 glideJob?.cancel()
                 appliedAutoOffsets.fill(0f)
             } else {
-                refreshMatchForActiveDevice()
+                safeRefreshMatch()
             }
         }
         recomputeTuning()
@@ -254,7 +336,7 @@ class AudioEngineController(
         policy.reset()
         glideJob?.cancel()
         appliedAutoOffsets.fill(0f)
-        refreshMatchForActiveDevice()
+        safeRefreshMatch()
         recomputeTuning()
         publishState()
     }
@@ -273,7 +355,12 @@ class AudioEngineController(
         publishState()
     }
 
-    fun listDeviceProfiles(): List<AutoEqProfileSummary> = catalog?.summaries().orEmpty()
+    fun listDeviceProfiles(): List<AutoEqProfileSummary> = try {
+        catalog?.summaries().orEmpty()
+    } catch (t: Throwable) {
+        report("autoeq", t)
+        emptyList()
+    }
 
     /** Sample count of the active device's taste model (test visibility). */
     internal fun learnerSampleCount(): Int = currentModel?.sampleCount ?: 0
@@ -282,7 +369,14 @@ class AudioEngineController(
 
     /** Re-reads PCM/bit-perfect/spatial status from the service. */
     fun refreshRuntime() {
-        val probes = runtimeProbe()
+        if (runtimeDisabled) return
+        val probes = try {
+            runtimeProbe()
+        } catch (t: Throwable) {
+            runtimeDisabled = true
+            report("engine_runtime", t)
+            return
+        }
         val pcm = probes.pcm
         val nowBypassed = pcm.bitPerfectActive || pcm.dspBypassed
         if (lastBypassNotified != nowBypassed) {
@@ -294,7 +388,11 @@ class AudioEngineController(
                 lastTonalVector.fill(0f)
                 tonalAvailable = false
             }
-            onBypassChanged(nowBypassed)
+            try {
+                onBypassChanged(nowBypassed)
+            } catch (t: Throwable) {
+                report("engine_controller", t)
+            }
         } else {
             bypassed = nowBypassed
         }
@@ -323,22 +421,57 @@ class AudioEngineController(
     // ---- Analysis window ---------------------------------------------------
 
     private fun startTicker() {
-        if (tickerJob != null) return
+        if (tickerJob != null || tickerDisabled) return
         tickerJob = scope.launch(controlDispatcher) {
             while (isActive) {
                 delay(TICK_INTERVAL_MS)
-                tick()
+                try {
+                    tick()
+                } catch (t: Throwable) {
+                    // Last line of defence: never let a tick kill the process.
+                    tickerDisabled = true
+                    report("engine_controller", t)
+                    return@launch
+                }
             }
         }
     }
 
     private fun tick() {
         refreshRuntime()
-        if (bypassed) return
-        val tap = activeTapProvider() ?: return
-        if (!isPlayingProvider()) return
-        if (!tap.readLevels(levelsScratch)) return
-        processAnalysisWindow(levelsScratch, TICK_SECONDS, paused = false)
+        if (bypassed || tonalDisabled || tickerDisabled) return
+        val tap = try {
+            activeTapProvider()
+        } catch (t: Throwable) {
+            tonalDisabled = true
+            report("tonal_tap", t)
+            return
+        } ?: return
+        // The player providers must run on the main thread (controlDispatcher);
+        // a failure disables the ticker but keeps runtime state refreshing.
+        val playing = try {
+            isPlayingProvider()
+        } catch (t: Throwable) {
+            tickerDisabled = true
+            tickerJob?.cancel()
+            report("engine_controller", t)
+            return
+        }
+        if (!playing) return
+        val levels = try {
+            tap.readLevels(levelsScratch)
+        } catch (t: Throwable) {
+            tonalDisabled = true
+            report("tonal_tap", t)
+            return
+        }
+        if (!levels) return
+        try {
+            processAnalysisWindow(levelsScratch, TICK_SECONDS, paused = false)
+        } catch (t: Throwable) {
+            tonalDisabled = true
+            report("tonal_learner", t)
+        }
     }
 
     /** Control-side handling of one 2-second analysis window. */
@@ -426,14 +559,21 @@ class AudioEngineController(
             confidence = model?.confidence ?: 0f,
         )
         val applier = tuningApplier ?: return
-        val userBands = if (userEnabled) userCurve.bands() else emptyList()
-        if (baseline.isEmpty() && !anyCorrection && !learnedActive) {
-            // Preserve the legacy curve exactly when the engine adds nothing.
-            applier(userEnabled, if (userEnabled) userCurve else EqCurve.FLAT, userBalance)
-        } else {
-            val combined = EqBandComposer.composeEngineBands(userBands, baseline, correction)
-            val curve = if (combined.isEmpty()) EqCurve.FLAT else parametricCurve(combined)
-            applier(combined.isNotEmpty() || userEnabled, curve, userBalance)
+        if (tuningDisabled) return
+        try {
+            val userBands = if (userEnabled) userCurve.bands() else emptyList()
+            if (baseline.isEmpty() && !anyCorrection && !learnedActive) {
+                // Preserve the legacy curve exactly when the engine adds nothing.
+                applier(userEnabled, if (userEnabled) userCurve else EqCurve.FLAT, userBalance)
+            } else {
+                val combined = EqBandComposer.composeEngineBands(userBands, baseline, correction)
+                val curve = if (combined.isEmpty()) EqCurve.FLAT else parametricCurve(combined)
+                applier(combined.isNotEmpty() || userEnabled, curve, userBalance)
+            }
+        } catch (t: Throwable) {
+            // Leave tuning at its last good value instead of throwing on the audio path.
+            tuningDisabled = true
+            report("engine_tuning", t)
         }
     }
 
@@ -532,16 +672,29 @@ class AudioEngineController(
     private fun persistTasteDebounced() {
         val key = activeIdentity?.deviceKey ?: return
         val model = currentModel ?: return
-        tasteRepository?.saveDebounced(key, model.exportState())
+        try {
+            tasteRepository?.saveDebounced(key, model.exportState())
+        } catch (t: Throwable) {
+            report("taste_learner", t)
+        }
     }
 
     private fun persistTasteNow() {
         val key = activeIdentity?.deviceKey ?: return
         val model = currentModel ?: return
         val repo = tasteRepository ?: return
-        val state = model.exportState()
+        val state = try {
+            model.exportState()
+        } catch (t: Throwable) {
+            report("taste_learner", t)
+            return
+        }
         scope.launch(ioDispatcher) {
-            runCatching { repo.saveNow(key, state) }
+            try {
+                repo.saveNow(key, state)
+            } catch (t: Throwable) {
+                report("taste_learner", t)
+            }
         }
     }
 

@@ -189,10 +189,20 @@ static void TestMultiPartitionAgreesWithDirectConvolution() {
     irL[i] = (i == 0 ? 1.0f : 0.0f) + 0.25f * std::exp(-t / 90.0f) * std::sin(t * 0.11f);
     irR[i] = 0.6f * (i == 0 ? 1.0f : 0.0f) + 0.20f * std::exp(-t / 70.0f) * std::cos(t * 0.09f);
   }
-  // Ensure peak is exactly 1 so normalization is the identity.
+  // Apply the same energy normalization (with the 1.0 peak cap) the loader
+  // applies, so the direct-convolution reference uses the loaded IR.
   float peak = 0.0f;
-  for (int i = 0; i < irLen; ++i) peak = std::max(peak, std::max(std::fabs(irL[i]), std::fabs(irR[i])));
-  for (int i = 0; i < irLen; ++i) { irL[i] /= peak; irR[i] /= peak; }
+  double energy = 0.0;
+  for (int i = 0; i < irLen; ++i) {
+    peak = std::max(peak, std::max(std::fabs(irL[i]), std::fabs(irR[i])));
+    energy += 0.5 * (static_cast<double>(irL[i]) * irL[i] + static_cast<double>(irR[i]) * irR[i]);
+  }
+  double normGain = 1.0 / std::sqrt(energy);
+  if (peak * normGain > 1.0) normGain = 1.0 / peak;
+  for (int i = 0; i < irLen; ++i) {
+    irL[i] = static_cast<float>(irL[i] * normGain);
+    irR[i] = static_cast<float>(irR[i] * normGain);
+  }
 
   PartitionedConvolver conv(rate);
   CHECK(conv.LoadImpulse(irL.data(), irR.data(), irLen, rate) == irLen, "loaded multi-partition IR");
@@ -247,7 +257,24 @@ static void TestResampleNormalizeAndFloatWav() {
   }
   const int irPeak = peak - kBlockFrames;
   CHECK(std::abs(irPeak - 40) <= 1, "impulse position scales by the resample ratio");
-  CHECK_NEAR(buf[2 * peak], 1.0f, 1e-2, "IR is peak-normalized to 1.0");
+  CHECK(std::fabs(buf[2 * peak]) > 0.1f && std::fabs(buf[2 * peak]) <= 1.0f,
+        "IR is energy-normalized within the peak cap");
+
+  // Energy normalization with a shared gain and a 2.0 peak cap.
+  std::vector<float> nl = {0.5f, 0.0f, 0.0f, 0.0f};
+  std::vector<float> nr = {0.5f, 0.0f, 0.0f, 0.0f};
+  CHECK(bitchord::convolver::NormalizeIr(nl, nr), "single-tap IR normalizes");
+  CHECK_NEAR(nl[0], 1.0f, 1e-4, "single-tap IR reaches unity");
+  std::vector<float> denseL(1000, 0.1f);
+  std::vector<float> denseR(1000, 0.1f);
+  CHECK(bitchord::convolver::NormalizeIr(denseL, denseR), "dense IR normalizes");
+  double energy = 0.0;
+  for (size_t i = 0; i < denseL.size(); ++i) energy += 0.5 * (denseL[i] * denseL[i] + denseR[i] * denseR[i]);
+  CHECK_NEAR(std::sqrt(energy), 1.0f, 1e-3, "dense IR has unit energy");
+  std::vector<float> capL = {2.0f};
+  std::vector<float> capR = {0.2f};
+  CHECK(bitchord::convolver::NormalizeIr(capL, capR), "sparse IR normalizes");
+  CHECK_NEAR(capL[0], 1.0f, 1e-4, "sparse IR peak is capped at 1.0");
 }
 
 static void TestStereoWavAndCapLength() {
@@ -262,8 +289,11 @@ static void TestStereoWavAndCapLength() {
   }
   PartitionedConvolver conv(rate);
   const int loaded = conv.LoadImpulse(l.data(), r.data(), inFrames, rate);
-  CHECK(loaded == MaxIrFramesForRate(rate), "IR length is capped at 2 seconds");
-  CHECK(loaded == rate * kMaxIrSeconds, "cap constant matches 2 seconds");
+  CHECK(loaded == rate, "IR length is capped at 1 second by default");
+  conv.SetMaxIrSeconds(2.0f);
+  const int loadedLong = conv.LoadImpulse(l.data(), r.data(), inFrames, rate);
+  CHECK(loadedLong == MaxIrFramesForRate(rate), "IR length is capped at 2 seconds on request");
+  CHECK(loadedLong == rate * kMaxIrSeconds, "cap constant matches 2 seconds");
 
   // Also via WAV decode: declared frames are capped before allocation.
   std::vector<std::vector<float>> channels = {l, r};

@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.engine
 
 import kotlinx.serialization.Serializable
+import com.music.bitchord.playback.EqGrid15
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -30,7 +31,8 @@ data class DeviceTasteState(
     val lastVolumeDropAppliedMs: Long = -1L,
 ) {
     companion object {
-        const val SCHEMA_VERSION = 1
+        /** v2: 15 bands on [EqGrid15]. v1 (10 octave bands) migrates on load. */
+        const val SCHEMA_VERSION = 2
     }
 }
 
@@ -54,8 +56,8 @@ data class LearnedOffsets(
 /**
  * Per-device online ridge regression learner.
  *
- * Recursive least squares with a forgetting factor maps an 11-element feature
- * vector ([tonal vector of 10 bands] + bias) to 10 band offsets. Integer/float
+ * Recursive least squares with a forgetting factor maps a 16-element feature
+ * vector ([tonal vector of 15 grid bands] + bias) to 15 band offsets. Integer/float
  * precision: weights and covariance are computed in Double for stability and
  * stored as Float in the persisted JSON. A model owns roughly 1 KB of numbers
  * (well under the 2 MB per-device budget) and is isolated by [deviceKey]: one
@@ -75,9 +77,9 @@ data class LearnedOffsets(
  */
 class DeviceTasteModel(val deviceKey: String) {
 
-    /** Flattened 10 x 11 weight matrix, row-major per output band. */
+    /** Flattened 15 x 16 weight matrix, row-major per output band. */
     private val weights = DoubleArray(OUTPUTS * FEATURES)
-    /** 11 x 11 inverse covariance matrix. */
+    /** 16 x 16 inverse covariance matrix. */
     private val covariance = DoubleArray(FEATURES * FEATURES) { i ->
         val row = i / FEATURES
         val col = i % FEATURES
@@ -218,19 +220,104 @@ class DeviceTasteModel(val deviceKey: String) {
         lastVolumeDropAppliedMs = lastVolumeDropAppliedMs,
     )
 
-    /** Restores persisted state. Ignores states for another device or schema. */
+    /**
+     * Restores persisted state. Ignores states for another device, corrupt
+     * arrays or an unknown schema. Version 1 (10 octave bands) is migrated by
+     * log-frequency interpolation onto [EqGrid15]; a failed migration returns
+     * false so the caller can reset just that device.
+     */
     fun restore(state: DeviceTasteState): Boolean {
         if (state.deviceKey != deviceKey) return false
-        if (state.schemaVersion != DeviceTasteState.SCHEMA_VERSION) return false
-        if (state.weights.size != weights.size || state.covariance.size != covariance.size) return false
-        for (i in weights.indices) weights[i] = state.weights[i].toDouble()
-        for (i in covariance.indices) covariance[i] = state.covariance[i].toDouble()
-        sampleCount = state.sampleCount.coerceAtLeast(0)
-        adjustmentCount = state.adjustmentCount.coerceAtLeast(0)
-        confidence = state.confidence.coerceIn(0f, 1f)
-        lastAutoEqChangeMs = state.lastAutoEqChangeMs
-        lastVolumeDropAppliedMs = state.lastVolumeDropAppliedMs
+        val migrated: DeviceTasteState? = try {
+            when (state.schemaVersion) {
+                DeviceTasteState.SCHEMA_VERSION -> {
+                    if (state.weights.size != weights.size || state.covariance.size != covariance.size) {
+                        null
+                    } else if (!allFinite(state.weights) || !allFinite(state.covariance)) {
+                        null
+                    } else {
+                        state
+                    }
+                }
+                1 -> migrateV1(state)
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (migrated == null) return false
+        for (i in weights.indices) weights[i] = migrated.weights[i].toDouble()
+        for (i in covariance.indices) covariance[i] = migrated.covariance[i].toDouble()
+        sampleCount = migrated.sampleCount.coerceAtLeast(0)
+        adjustmentCount = migrated.adjustmentCount.coerceAtLeast(0)
+        confidence = if (migrated.confidence.isFinite()) migrated.confidence.coerceIn(0f, 1f) else 0f
+        lastAutoEqChangeMs = migrated.lastAutoEqChangeMs
+        lastVolumeDropAppliedMs = migrated.lastVolumeDropAppliedMs
         return true
+    }
+
+    private fun allFinite(values: List<Float>): Boolean = values.all { it.isFinite() }
+
+    /** v1 10-band weights/covariance interpolated onto the 15-band grid. */
+    private fun migrateV1(state: DeviceTasteState): DeviceTasteState? {
+        val oldBands = 10
+        val oldFeatures = 11
+        val oldBias = 10
+        if (state.weights.size != oldBands * oldFeatures) return null
+        if (state.covariance.size != oldFeatures * oldFeatures) return null
+        if (!allFinite(state.weights) || !allFinite(state.covariance)) return null
+
+        val w = EqGrid15.interpolationWeightsFrom10()
+        val oldFeatureMap = Array(FEATURES) { f ->
+            DoubleArray(oldFeatures) { old ->
+                if (f < BANDS && old < oldBias) w[f][old].toDouble() else if (f == BIAS_INDEX && old == oldBias) 1.0 else 0.0
+            }
+        }
+        val newWeights = DoubleArray(OUTPUTS * FEATURES)
+        for (outNew in 0 until OUTPUTS) {
+            for (fNew in 0 until FEATURES) {
+                var sum = 0.0
+                for (outOld in 0 until oldBands) {
+                    val outWeight = w[outNew][outOld].toDouble()
+                    if (outWeight == 0.0) continue
+                    var inner = 0.0
+                    for (fOld in 0 until oldFeatures) {
+                        val fw = oldFeatureMap[fNew][fOld]
+                        if (fw != 0.0) inner += fw * state.weights[outOld * oldFeatures + fOld]
+                    }
+                    sum += outWeight * inner
+                }
+                if (!sum.isFinite()) return null
+                newWeights[outNew * FEATURES + fNew] = sum
+            }
+        }
+        val newCov = DoubleArray(FEATURES * FEATURES)
+        for (a in 0 until FEATURES) {
+            for (b in 0 until FEATURES) {
+                var sum = 0.0
+                for (oa in 0 until oldFeatures) {
+                    val wa = oldFeatureMap[a][oa]
+                    if (wa == 0.0) continue
+                    for (ob in 0 until oldFeatures) {
+                        val wb = oldFeatureMap[b][ob]
+                        if (wb != 0.0) sum += wa * wb * state.covariance[oa * oldFeatures + ob]
+                    }
+                }
+                if (!sum.isFinite()) return null
+                newCov[a * FEATURES + b] = sum
+            }
+        }
+        return DeviceTasteState(
+            schemaVersion = DeviceTasteState.SCHEMA_VERSION,
+            deviceKey = state.deviceKey,
+            weights = newWeights.map { it.toFloat() },
+            covariance = newCov.map { it.toFloat() },
+            sampleCount = state.sampleCount,
+            adjustmentCount = state.adjustmentCount,
+            confidence = state.confidence,
+            lastAutoEqChangeMs = state.lastAutoEqChangeMs,
+            lastVolumeDropAppliedMs = state.lastVolumeDropAppliedMs,
+        )
     }
 
     // ---- RLS core ----------------------------------------------------------
@@ -307,15 +394,15 @@ class DeviceTasteModel(val deviceKey: String) {
     }
 
     companion object {
-        const val BANDS = 10
-        const val FEATURES = 11
-        const val OUTPUTS = 10
+        const val BANDS = EqGrid15.BANDS
+        const val FEATURES = BANDS + 1
+        const val OUTPUTS = BANDS
         const val MIN_SAMPLES_FOR_APPLY = 5
         const val MAX_OFFSET_DB = 3f
         const val MAX_STORAGE_BYTES = 2 * 1024 * 1024
         const val VOLUME_DROP_WINDOW_MS = 5_000L
 
-        private const val BIAS_INDEX = 10
+        private const val BIAS_INDEX = BANDS
         private const val FORGETTING_FACTOR = 0.995
         private const val INITIAL_COVARIANCE = 10.0
         private const val MAX_COVARIANCE = 1_000.0

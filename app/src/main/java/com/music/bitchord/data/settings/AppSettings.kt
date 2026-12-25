@@ -23,6 +23,7 @@ import com.music.bitchord.data.proxy.ProxyRouter
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.playback.AutoMixVisualFeed
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqLayout
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.playback.dsp.AnalogWarmthSettings
@@ -574,6 +575,15 @@ object AppSettings {
 
     /** The manual tab's seven gains, in decibels, low to high. */
     val equalizerBands = MutableStateFlow(EqualizerPreset.FLAT.bands)
+
+    /** Fifteen-band graphic gains on [EqGrid15], low to high. */
+    val equalizer15Bands = MutableStateFlow(List(EqGrid15.BANDS) { 0f })
+
+    /** True when the 15-band curve is the active user-EQ curve. */
+    val equalizer15Active = MutableStateFlow(false)
+
+    /** Which EQ view the screen shows: false = simple (default), true = 15-band. */
+    val equalizer15View = MutableStateFlow(false)
 
     /**
      * Which preset the bands currently are, or [EqualizerPreset.CUSTOM].
@@ -1479,8 +1489,33 @@ object AppSettings {
             .takeIf { it.isFinite() }
             ?.coerceIn(-1f, 1f)
             ?: 0f
-        equalizerBands.value = runCatching { readEqualizerBands() }.getOrDefault(EqualizerPreset.FLAT.bands)
+        equalizerBands.value = runCatching { readEqualizerBands() }.getOrElse { error ->
+            recordEqMigrationFailure("eq_legacy_bands", error)
+            EqualizerPreset.FLAT.bands
+        }
         equalizerPreset.value = EqualizerPreset.matching(equalizerBands.value)
+        equalizer15Bands.value = runCatching {
+            loadEqualizer15Bands(
+                mode = equalizerMode.value,
+                legacyBands = equalizerBands.value,
+                toneX = equalizerToneX.value,
+                toneY = equalizerToneY.value,
+                focused = equalizerFocused.value,
+            )
+        }.getOrElse { error ->
+            recordEqMigrationFailure("eq_15_migration", error)
+            List(EqGrid15.BANDS) { 0f }
+        }
+        equalizer15Active.value = runCatching { prefs.getBoolean(KEY_EQ_15_ACTIVE, false) }
+            .getOrElse { error ->
+                recordEqMigrationFailure("eq_15_state", error)
+                false
+            }
+        equalizer15View.value = runCatching { prefs.getBoolean(KEY_EQ_15_VIEW, false) }
+            .getOrElse { error ->
+                recordEqMigrationFailure("eq_15_state", error)
+                false
+            }
         playbackSpeed.value = prefs.getFloat(KEY_SPEED, 1.0f)
         karaokeMix.value = com.music.bitchord.ui.player.KaraokeMix(
             vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0.2f).coerceIn(0f, 1f),
@@ -2037,7 +2072,8 @@ object AppSettings {
 
     fun setEqualizerMode(value: EqualizerMode) {
         equalizerMode.value = value
-        prefs.edit().putString(KEY_EQ_MODE, value.name).apply()
+        equalizer15Active.value = false
+        prefs.edit().putString(KEY_EQ_MODE, value.name).putBoolean(KEY_EQ_15_ACTIVE, false).apply()
     }
 
     fun setEqualizerTone(x: Int, y: Int) {
@@ -2046,12 +2082,18 @@ object AppSettings {
         val clampedY = y.coerceIn(-steps, steps)
         equalizerToneX.value = clampedX
         equalizerToneY.value = clampedY
-        prefs.edit().putInt(KEY_EQ_TONE_X, clampedX).putInt(KEY_EQ_TONE_Y, clampedY).apply()
+        equalizer15Active.value = false
+        prefs.edit()
+            .putInt(KEY_EQ_TONE_X, clampedX)
+            .putInt(KEY_EQ_TONE_Y, clampedY)
+            .putBoolean(KEY_EQ_15_ACTIVE, false)
+            .apply()
     }
 
     fun setEqualizerFocused(value: Boolean) {
         equalizerFocused.value = value
-        prefs.edit().putBoolean(KEY_EQ_FOCUSED, value).apply()
+        equalizer15Active.value = false
+        prefs.edit().putBoolean(KEY_EQ_FOCUSED, value).putBoolean(KEY_EQ_15_ACTIVE, false).apply()
     }
 
     fun setEqualizerBalance(value: Float) {
@@ -2073,7 +2115,11 @@ object AppSettings {
         }
         equalizerBands.value = clamped
         equalizerPreset.value = EqualizerPreset.matching(clamped)
-        prefs.edit().putString(KEY_EQ_BANDS, clamped.joinToString(",")).apply()
+        equalizer15Active.value = false
+        prefs.edit()
+            .putString(KEY_EQ_BANDS, clamped.joinToString(","))
+            .putBoolean(KEY_EQ_15_ACTIVE, false)
+            .apply()
     }
 
     /** Applies a preset's curve. [EqualizerPreset.CUSTOM] carries none, so it does nothing. */
@@ -2102,6 +2148,109 @@ object AppSettings {
                 0f
             }
         }
+    }
+
+    // ---- 15-band graphic EQ -------------------------------------------------
+
+    fun setEqualizer15View(view: Boolean) {
+        equalizer15View.value = view
+        prefs.edit().putBoolean(KEY_EQ_15_VIEW, view).apply()
+    }
+
+    fun setEqualizer15Bands(values: List<Float>) {
+        val clamped = List(EqGrid15.BANDS) {
+            val v = values.getOrElse(it) { 0f }
+            if (v.isFinite()) v.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB) else 0f
+        }
+        equalizer15Bands.value = clamped
+        equalizer15Active.value = true
+        prefs.edit()
+            .putString(KEY_EQ_15_BANDS, clamped.joinToString(","))
+            .putBoolean(KEY_EQ_15_ACTIVE, true)
+            .apply()
+    }
+
+    fun setEqualizer15Band(index: Int, value: Float) {
+        if (index !in 0 until EqGrid15.BANDS) return
+        val next = equalizer15Bands.value.toMutableList()
+        next[index] = if (value.isFinite()) value.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB) else 0f
+        setEqualizer15Bands(next)
+    }
+
+    /** Double-tap reset for one 15-band slider. */
+    fun resetEqualizer15Band(index: Int) = setEqualizer15Band(index, 0f)
+
+    /** Applies a legacy preset mapped onto the 15-band grid. */
+    fun setEqualizer15Preset(preset: EqualizerPreset) {
+        if (preset == EqualizerPreset.CUSTOM) return
+        val bands = try {
+            EqGrid15.migratePreset(preset)
+        } catch (t: Throwable) {
+            recordEqMigrationFailure("eq_15_preset", t)
+            List(EqGrid15.BANDS) { 0f }
+        }
+        setEqualizer15Bands(bands)
+    }
+
+    /** Raw stored 15-band CSV, or null if absent/corrupt/wrong length. */
+    internal fun parseEqualizer15Bands(stored: String?): List<Float>? {
+        if (stored.isNullOrBlank()) return null
+        val tokens = stored.split(",")
+        if (tokens.size != EqGrid15.BANDS) return null
+        val out = ArrayList<Float>(EqGrid15.BANDS)
+        for (token in tokens) {
+            val value = token.trim().toFloatOrNull()
+            if (value == null || !value.isFinite()) return null
+            out.add(value.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB))
+        }
+        return out
+    }
+
+    private fun loadEqualizer15Bands(
+        mode: EqualizerMode,
+        legacyBands: List<Float>,
+        toneX: Int,
+        toneY: Int,
+        focused: Boolean,
+    ): List<Float> {
+        val stored = runCatching { prefs.getString(KEY_EQ_15_BANDS, null) }.getOrNull()
+        val parsed = parseEqualizer15Bands(stored)
+        if (parsed != null) return parsed
+        if (!stored.isNullOrBlank()) {
+            recordEqMigrationFailure(
+                "eq_15_bands",
+                IllegalArgumentException("Saved 15-band EQ is corrupt; migrated legacy settings"),
+            )
+        }
+        return migrateLegacyTo15(
+            mode = mode,
+            legacyBands = legacyBands,
+            toneX = toneX,
+            toneY = toneY,
+            focused = focused,
+        )
+    }
+
+    /** Fail-safe migration of legacy seven sliders or tone pad to the 15-band grid. */
+    internal fun migrateLegacyTo15(
+        mode: EqualizerMode,
+        legacyBands: List<Float>,
+        toneX: Int,
+        toneY: Int,
+        focused: Boolean,
+    ): List<Float> = try {
+        if (mode == EqualizerMode.DYNAMIC) {
+            EqGrid15.migrateLegacyTone(toneX, toneY, focused)
+        } else {
+            EqGrid15.migrateLegacyBands(legacyBands)
+        }
+    } catch (t: Throwable) {
+        recordEqMigrationFailure("eq_migration", t)
+        List(EqGrid15.BANDS) { 0f }
+    }
+
+    private fun recordEqMigrationFailure(feature: String, error: Throwable) {
+        runCatching { com.music.bitchord.crash.CrashReporter.nonFatal(feature, error) }
     }
 
     fun setKaraokeLevel(stem: com.music.bitchord.ui.player.KaraokeStem, value: Float) {
@@ -3247,6 +3396,9 @@ object AppSettings {
     private const val KEY_EQ_FOCUSED = "equalizer_focused"
     private const val KEY_EQ_BALANCE = "equalizer_balance"
     private const val KEY_EQ_BANDS = "equalizer_bands"
+    private const val KEY_EQ_15_BANDS = "equalizer_bands_15"
+    private const val KEY_EQ_15_ACTIVE = "equalizer_15_active"
+    private const val KEY_EQ_15_VIEW = "equalizer_15_view"
     private const val KEY_SPEED = "playback_speed"
     private const val KEY_KARAOKE_LEVEL = "karaoke_vocal_level"
     private const val KEY_KARAOKE_DRUMS = "karaoke_drums_level"

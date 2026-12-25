@@ -84,6 +84,7 @@ import kotlinx.coroutines.guava.future
 import android.os.Build
 import com.music.bitchord.playback.audio.AnalysisTap
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.audio.AudioDiagnostics
 import com.music.bitchord.playback.dsp.CrossfeedPreset
 import com.music.bitchord.playback.dsp.DspStatus
 import com.music.bitchord.playback.dsp.DspStatusBus
@@ -96,6 +97,8 @@ import com.music.bitchord.playback.engine.EngineRuntimeProbes
 import com.music.bitchord.playback.engine.PcmProbeResult
 import com.music.bitchord.playback.engine.SharedPrefsEngineStore
 import com.music.bitchord.playback.engine.SpatialProbeResult
+import com.music.bitchord.playback.engine.TrackContextProvider
+import com.music.bitchord.playback.engine.TrackFeatureSnapshot
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
@@ -1513,7 +1516,6 @@ class PlaybackService : MediaLibraryService() {
             }
 
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) withEngine { it.onTrackEnded(1f) }
-            withEngine { it.onTrackChanged() }
 
             // A skip someone asked for: a headset button, the notification or
             // the watch (an in-app press has already buzzed, and the gate in
@@ -1699,6 +1701,15 @@ class PlaybackService : MediaLibraryService() {
 
     /** Registered alongside [playbackListener], and moved with it. */
     private val formatListener = object : AnalyticsListener {
+        override fun onAudioUnderrun(
+            eventTime: AnalyticsListener.EventTime,
+            bufferSize: Int,
+            bufferSizeMs: Long,
+            elapsedSinceLastFeedMs: Long,
+        ) {
+            AudioDiagnostics.recordUnderrun()
+        }
+
         override fun onAudioInputFormatChanged(
             eventTime: AnalyticsListener.EventTime,
             format: Format,
@@ -5056,6 +5067,9 @@ class PlaybackService : MediaLibraryService() {
         // is precisely what carries the applied gain across the swap.
         setupLoudness(mediaItem?.mediaId)
         scheduleLoudnessRetry(mediaItem?.mediaId)
+        // Every track-change path (ordinary transition and crossfade handoff)
+        // resets the live tonal EMA/offsets and resolves the new track's style.
+        withEngine { it.onTrackChanged(mediaItem?.mediaId) }
 
         // Keep a real, bounded history in the player rather than merely hiding
         // old rows in Compose. MediaController mirrors the playlist across the
@@ -9109,6 +9123,8 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.equalizerFocused,
                 AppSettings.equalizerBalance,
                 AppSettings.equalizerBands,
+                AppSettings.equalizer15Bands,
+                AppSettings.equalizer15Active,
             ) { }.collect { applyEqualizer() }
         }
         scope.launch {
@@ -9178,18 +9194,35 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun applyEqualizer() {
         val enabled = AppSettings.equalizerEnabled.value
-        val curve = when (AppSettings.equalizerMode.value) {
-            EqualizerMode.DYNAMIC -> toneCurve(
-                x = AppSettings.equalizerToneX.value,
-                y = AppSettings.equalizerToneY.value,
-                focused = AppSettings.equalizerFocused.value,
-            )
-            EqualizerMode.MANUAL -> manualCurve(AppSettings.equalizerBands.value)
-        }
+        // Presets, the tone pad and sliders edit only the user layer. The
+        // engine composes it with headphone correction, live song adaptation
+        // and learned taste, and pushes the one composed curve to both players.
+        val use15 = AppSettings.equalizer15Active.value
+        val layer = com.music.bitchord.playback.UserEqLayer(
+            presetId = AppSettings.equalizerPreset.value.name,
+            mode = if (use15) {
+                com.music.bitchord.playback.UserEqMode.MANUAL
+            } else {
+                when (AppSettings.equalizerMode.value) {
+                    EqualizerMode.DYNAMIC -> com.music.bitchord.playback.UserEqMode.DYNAMIC
+                    EqualizerMode.MANUAL -> com.music.bitchord.playback.UserEqMode.MANUAL
+                }
+            },
+            toneX = AppSettings.equalizerToneX.value,
+            toneY = AppSettings.equalizerToneY.value,
+            focused = AppSettings.equalizerFocused.value,
+            bandGainsDb = AppSettings.equalizerBands.value,
+            grid15BandsDb = if (use15) AppSettings.equalizer15Bands.value else emptyList(),
+            enabled = enabled,
+        )
         val balance = AppSettings.equalizerBalance.value
-        withEngine { it.setUserEq(enabled, curve, balance) }
-        if (enabled && AppSettings.equalizerMode.value == EqualizerMode.MANUAL) {
-            withEngine { it.onManualEqChanged(AppSettings.equalizerBands.value) }
+        withEngine { it.setUserEqLayer(layer, balance) }
+        if (enabled && (use15 || AppSettings.equalizerMode.value == EqualizerMode.MANUAL)) {
+            withEngine {
+                it.onManualEqChanged(
+                    if (use15) AppSettings.equalizer15Bands.value else AppSettings.equalizerBands.value,
+                )
+            }
         }
     }
 
@@ -9212,10 +9245,46 @@ class PlaybackService : MediaLibraryService() {
             controlDispatcher = Dispatchers.Main.immediate,
             ioDispatcher = Dispatchers.IO,
             onError = { feature, error -> com.music.bitchord.crash.CrashReporter.nonFatal(feature, error) },
+            trackContext = object : TrackContextProvider {
+                override fun genreFor(mediaId: String): String? {
+                    val item = player?.currentMediaItem ?: return null
+                    if (item.mediaId != mediaId) return null
+                    val song = runCatching { item.toSong() }.getOrNull()
+                    if (song?.isPodcast == true) return "podcast"
+                    val meta = item.mediaMetadata
+                    val fromMeta = meta.genre?.toString()?.takeIf { it.isNotBlank() }
+                    if (fromMeta != null) return fromMeta
+                    val extras = meta.extras
+                    for (key in arrayOf("genre", "genres", "tag", "tags")) {
+                        val value = extras?.getString(key)?.takeIf { it.isNotBlank() }
+                        if (value != null) return value
+                    }
+                    return null
+                }
+
+                override fun featuresFor(mediaId: String): TrackFeatureSnapshot? {
+                    val a = trackAnalyzer.analysisFor(mediaId)
+                    val energy = if (a.energyCurve.isEmpty()) null
+                        else a.energyCurve.map { it.energy }.average().toFloat()
+                    val low = if (a.lowEnergyCurve.isEmpty()) null
+                        else a.lowEnergyCurve.map { it.energy }.average().toFloat()
+                    if (a.bpm <= 0.0 && energy == null && low == null && a.key.isBlank()) return null
+                    return TrackFeatureSnapshot(
+                        bpm = if (a.bpm > 0.0) a.bpm.toFloat() else null,
+                        energy = energy,
+                        lowBandEnergy = low,
+                        key = a.key,
+                        vocalProbability = a.vocalProbability.takeIf { it > 0.0 }?.toFloat(),
+                    )
+                }
+
+                override fun vocalProbabilityFor(mediaId: String): Float? =
+                    trackAnalyzer.analysisFor(mediaId).vocalProbability.takeIf { it > 0.0 }?.toFloat()
+            },
         )
-        controller.attachTuningApplier { enabled, curve, balance ->
-            equalizerProcessorA.setTuning(enabled, curve, balance)
-            equalizerProcessorB.setTuning(enabled, curve, balance)
+        controller.attachTimedTuningApplier { enabled, curve, balance, glideMs ->
+            equalizerProcessorA.setTuning(enabled, curve, balance, glideMs)
+            equalizerProcessorB.setTuning(enabled, curve, balance, glideMs)
         }
         AudioEngineBus.attach(controller, scope)
         return controller
@@ -9328,6 +9397,8 @@ class PlaybackService : MediaLibraryService() {
         runCatching { dspChainB?.applySettings(settings, musicVol, playerVol) }
             .onFailure { com.music.bitchord.crash.CrashReporter.nonFatal("dsp_chain", it) }
         val chain = dspChainA ?: dspChainB
+        // The diagnostics screen reads the chain that is currently audible.
+        AudioDiagnostics.chainProvider = { if (activeFilter === transitionFilterA) dspChainA else dspChainB }
         val routeHint = AudioRouting.canUsuallyReproduceSubBass(status.routeKind)
         val snapshot = try {
             chain?.statusSnapshot(bypassReason, routeHint)

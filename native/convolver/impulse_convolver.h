@@ -27,8 +27,12 @@ namespace bitchord::convolver {
 inline constexpr int kBlockFrames = 256;
 inline constexpr int kFftSize = kBlockFrames * 2;
 
-// Impulse responses are truncated to this length after resampling.
+// Hard upper bound for an impulse response after resampling. The default
+// active cap is 1 second (see SetMaxIrSeconds); 2 seconds is opt-in.
 inline constexpr int kMaxIrSeconds = 2;
+
+// Default active IR length cap, in seconds.
+inline constexpr float kDefaultIrSeconds = 1.0f;
 
 // Windowed-sinc resampler half width, in input samples (64-tap total).
 inline constexpr int kResampleHalfWidth = 32;
@@ -52,8 +56,9 @@ bool DecodeWav(const uint8_t* data, size_t size, WavIr& out);
 // rates. Output is capped at MaxIrFramesForRate(outRate).
 void ResampleIr(const std::vector<float>& in, int inRate, int outRate, std::vector<float>& out);
 
-// Peak-normalizes left and right with one shared gain so stereo balance is
-// preserved. Returns false for a silent or non-finite IR.
+// Normalizes left and right by energy (RMS, wet gain ~= dry gain) with one
+// shared gain so stereo balance is preserved, then applies a safe peak cap
+// (kMaxIrPeak). Returns false for a silent or non-finite IR.
 bool NormalizeIr(std::vector<float>& left, std::vector<float>& right);
 
 class PartitionedConvolver {
@@ -71,6 +76,13 @@ class PartitionedConvolver {
   // Same, from already-decoded mono/stereo float channels. right may be null
   // for a mono IR. Returns the loaded IR length in frames, 0 on failure.
   int LoadImpulse(const float* left, const float* right, int frames, int sourceRate);
+
+  // IR length cap for future loads and a live quality reduction (caps the
+  // active partition count to one second) used by the adaptive guard. Both
+  // are safe on the control thread; SetQualityReduced is a plain flag write
+  // and is also safe on the audio thread.
+  void SetMaxIrSeconds(float seconds);
+  void SetQualityReduced(bool reduced);
 
   // Latency in frames at the current sample rate: kBlockFrames while ready,
   // 0 otherwise.

@@ -78,6 +78,18 @@ Java_com_music_bitchord_playback_audio_convolver_ImpulseConvolverRenderer_native
 }
 
 JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_audio_convolver_ImpulseConvolverRenderer_nativeSetMaxIrSeconds(
+    JNIEnv*, jclass, jlong handle, jfloat seconds) {
+  if (handle != 0) From(handle)->SetMaxIrSeconds(seconds);
+}
+
+JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_audio_convolver_ImpulseConvolverRenderer_nativeSetQualityReduced(
+    JNIEnv*, jclass, jlong handle, jboolean reduced) {
+  if (handle != 0) From(handle)->SetQualityReduced(reduced == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_music_bitchord_playback_audio_convolver_ImpulseConvolverRenderer_nativeClear(
     JNIEnv*, jclass, jlong handle) {
   if (handle != 0) From(handle)->Clear();

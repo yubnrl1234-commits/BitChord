@@ -27,14 +27,15 @@ class ParametricEqCoreTest {
     }
 
     @Test
-    fun `parametric curve uses full auto pre-amp and caps at ten bands`() {
-        val bands = (0 until 12).map { i ->
+    fun `parametric curve uses full auto pre-amp and caps at fifteen bands`() {
+        val bands = (0 until 17).map { i ->
             EqBand(EqBandType.PEAK, 60f * (i + 1), 2f, 1f)
         }
         val curve = parametricCurve(bands)
-        assertEquals(10, curve.bandCount)
-        assertEquals(10, curve.bandTypes.size)
-        val expected = ParametricEq.autoPreampDb(bands.take(10))
+        assertEquals(15, curve.bandCount)
+        assertEquals(15, curve.bandTypes.size)
+        assertEquals(15, ParametricEq.MAX_EQ_BANDS)
+        val expected = ParametricEq.autoPreampDb(bands.take(15))
         assertEquals(expected, curve.preampDb, 1e-4f)
         assertTrue(curve.preampDb <= 0f)
     }

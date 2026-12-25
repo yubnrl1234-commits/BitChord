@@ -24,6 +24,10 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+// Energy-normalized IRs are capped at full scale, so even a sparse or
+// single-channel IR can never ask for peaks above 0 dBFS.
+constexpr float kMaxIrPeak = 1.0f;
+
 inline uint16_t ReadU16(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
@@ -227,19 +231,30 @@ bool NormalizeIr(std::vector<float>& left, std::vector<float>& right) {
   if (left.empty()) return false;
   if (right.size() != left.size()) right.resize(left.size(), 0.0f);
 
+  double energy = 0.0;
   float peak = 0.0f;
   for (size_t i = 0; i < left.size(); ++i) {
     if (!std::isfinite(left[i])) left[i] = 0.0f;
     if (!std::isfinite(right[i])) right[i] = 0.0f;
+    const double l = left[i];
+    const double r = right[i];
+    energy += 0.5 * (l * l + r * r);
     peak = std::max(peak, std::fabs(left[i]));
     peak = std::max(peak, std::fabs(right[i]));
   }
-  if (!std::isfinite(peak) || peak <= 1e-12f) return false;
+  if (!std::isfinite(energy) || energy <= 1e-24 || !std::isfinite(peak) || peak <= 1e-12f) {
+    return false;
+  }
 
-  const float gain = 1.0f / peak;
+  // Energy (RMS) normalization: convolving white noise with this IR keeps its
+  // RMS level, instead of letting a long decaying IR raise it by 10+ dB the
+  // way peak normalization did. One shared gain keeps stereo balance.
+  double gain = 1.0 / std::sqrt(energy);
+  if (peak * gain > kMaxIrPeak) gain = kMaxIrPeak / peak;
+  const float gainF = static_cast<float>(gain);
   for (size_t i = 0; i < left.size(); ++i) {
-    left[i] = FlushSmall(left[i] * gain);
-    right[i] = FlushSmall(right[i] * gain);
+    left[i] = FlushSmall(left[i] * gainF);
+    right[i] = FlushSmall(right[i] * gainF);
   }
   return true;
 }
@@ -260,6 +275,8 @@ struct PartitionedConvolver::Impl {
   int irFrames = 0;
   int partitions = 0;
   float yaw = 0.0f;
+  float maxIrSeconds = kDefaultIrSeconds;
+  bool qualityReduced = false;
 
   signalsmith::linear::SimpleFFT<float> fft;
 
@@ -358,6 +375,15 @@ struct PartitionedConvolver::Impl {
   }
 
   void ProcessBlock() {
+    // Adaptive quality reduction: stop convolving IR partitions beyond the
+    // first second. History still cycles through every allocated slot, so
+    // truncating the IR is a plain loop bound change with no allocation.
+    int activePartitions = partitions;
+    if (qualityReduced) {
+      const int oneSecond = std::max(1, (sampleRate + B - 1) / B);
+      if (activePartitions > oneSecond) activePartitions = oneSecond;
+    }
+
     // Forward FFT of the new input block, stored at histPos.
     std::fill(timeBuf.begin(), timeBuf.end(), Complex{0.0f, 0.0f});
     for (int i = 0; i < B; ++i) timeBuf[i] = Complex{inL[i], 0.0f};
@@ -370,7 +396,7 @@ struct PartitionedConvolver::Impl {
     std::fill(accL.begin(), accL.end(), Complex{0.0f, 0.0f});
     std::fill(accR.begin(), accR.end(), Complex{0.0f, 0.0f});
 
-    for (int k = 0; k < partitions; ++k) {
+    for (int k = 0; k < activePartitions; ++k) {
       int slot = histPos - k;
       if (slot < 0) slot += partitions;
       const Complex* xL = &histL[static_cast<size_t>(slot) * N];
@@ -447,6 +473,13 @@ int PartitionedConvolver::LoadImpulse(const float* left, const float* right, int
   }
 
   if (rl.empty() || rl.size() != rr.size()) return 0;
+  // Active IR length cap (1 s by default, 2 s on request).
+  const size_t cap = static_cast<size_t>(std::max(1, static_cast<int>(
+      std::llround(static_cast<double>(impl_->sampleRate) * impl_->maxIrSeconds))));
+  if (rl.size() > cap) {
+    rl.resize(cap);
+    rr.resize(cap);
+  }
   if (!NormalizeIr(rl, rr)) return 0;
   if (!impl_->Prepare(std::move(rl), std::move(rr))) {
     impl_->prepared = false;
@@ -466,6 +499,17 @@ int PartitionedConvolver::irFrames() const {
 
 bool PartitionedConvolver::ready() const {
   return impl_ && impl_->prepared;
+}
+
+void PartitionedConvolver::SetMaxIrSeconds(float seconds) {
+  if (!impl_) return;
+  if (!std::isfinite(seconds)) seconds = kDefaultIrSeconds;
+  impl_->maxIrSeconds = std::max(0.1f, std::min(static_cast<float>(kMaxIrSeconds), seconds));
+}
+
+void PartitionedConvolver::SetQualityReduced(bool reduced) {
+  if (!impl_) return;
+  impl_->qualityReduced = reduced;
 }
 
 void PartitionedConvolver::Clear() {
@@ -507,10 +551,15 @@ void PartitionedConvolver::Process(float* interleaved, int frames, float targetM
 
     m.mix += (targetMix - m.mix) * m.mixCoef;
     if (!std::isfinite(m.mix)) m.mix = targetMix;
-    const float mix = m.mix;
+    m.mix = std::max(0.0f, std::min(1.0f, m.mix));
+    // Constant-power wet/dry law: the dry and wet paths are uncorrelated, so
+    // their gains follow cos/sin (sqrt form) and a 50% mix loses 3 dB on each
+    // instead of summing to +6 dB the way a linear crossfade could.
+    const float dryGain = std::sqrt(1.0f - m.mix);
+    const float wetGain = std::sqrt(m.mix);
 
-    interleaved[idx] = FlushSmall(alignedDryL + (wetL - alignedDryL) * mix);
-    interleaved[idx + 1] = FlushSmall(alignedDryR + (wetR - alignedDryR) * mix);
+    interleaved[idx] = FlushSmall(alignedDryL * dryGain + wetL * wetGain);
+    interleaved[idx + 1] = FlushSmall(alignedDryR * dryGain + wetR * wetGain);
   }
 }
 

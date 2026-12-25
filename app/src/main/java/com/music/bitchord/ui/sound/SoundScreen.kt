@@ -9,6 +9,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +61,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -85,7 +89,12 @@ import com.music.bitchord.playback.dsp.WarmthModel
 import com.music.bitchord.playback.engine.ActiveDeviceState
 import com.music.bitchord.playback.engine.AudioEngineController
 import com.music.bitchord.playback.engine.AudioEngineState
+import com.music.bitchord.playback.engine.AutoEqActivity
 import com.music.bitchord.playback.engine.AutoEqMatchState
+import com.music.bitchord.playback.engine.AutoEqReason
+import com.music.bitchord.playback.engine.AutoEqStyle
+import com.music.bitchord.playback.engine.AutoEqTarget
+import com.music.bitchord.playback.engine.AutoEqTuning
 import com.music.bitchord.playback.engine.AutoEqProfileSummary
 import com.music.bitchord.playback.engine.DeviceCategory
 import com.music.bitchord.playback.engine.LearnedTasteState
@@ -581,7 +590,12 @@ private fun AutoTuningSection(
 ) {
     val engine = state.engine
     val device = engine.activeDevice
+    val activity = engine.autoEqActivity
     var confirmReset by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { onIntent(SoundIntent.SetAutoEqCompare(false)) }
+    }
 
     SettingsGroup(header = stringResource(R.string.sound_autotuning_title)) {
         SettingsSubRow(
@@ -590,6 +604,8 @@ private fun AutoTuningSection(
             checked = engine.autoEqEnabled,
             onCheckedChange = { onIntent(SoundIntent.SetAutoEqEnabled(it)) },
         )
+        RowDivider()
+        AutoEqStatusBlock(activity, engine)
         RowDivider()
         SliderRow(
             icon = SfIcons.Tune,
@@ -601,6 +617,90 @@ private fun AutoTuningSection(
             steps = 0,
             sliderContentDescription = stringResource(R.string.sound_strength),
         )
+        RowDivider()
+        SliderRow(
+            icon = SfIcons.Tune,
+            title = stringResource(R.string.sound_auto_range),
+            value = "${(kotlin.math.round(engine.autoRangeDb * 10f) / 10f)} dB",
+            sliderValue = engine.autoRangeDb,
+            onSliderValue = { onIntent(SoundIntent.SetAutoRangeDb(it)) },
+            valueRange = AutoEqTuning.MIN_RANGE_DB..AutoEqTuning.MAX_RANGE_DB,
+            steps = 0,
+            sliderContentDescription = stringResource(R.string.sound_auto_range),
+        )
+        RowDivider()
+        Text(
+            text = stringResource(R.string.sound_auto_target),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = ROW_INSET, vertical = 10.dp),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = ROW_INSET, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AutoEqTarget.entries.forEach { target ->
+                val selected = engine.autoTarget == target
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (selected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onIntent(SoundIntent.SetAutoTarget(target)) },
+                ) {
+                    Text(
+                        text = target.label,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    )
+                }
+            }
+        }
+        RowDivider()
+        Surface(
+            color = if (activity.compareActive) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+            contentColor = if (activity.compareActive) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .padding(horizontal = ROW_INSET, vertical = 10.dp)
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onIntent(SoundIntent.SetAutoEqCompare(true))
+                        waitForUpOrCancellation()
+                        onIntent(SoundIntent.SetAutoEqCompare(false))
+                    }
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = stringResource(
+                        if (activity.compareActive) R.string.sound_auto_compare_active else R.string.sound_auto_compare,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                )
+            }
+        }
         if (device != null) {
             RowDivider()
             SettingsSubRow(
@@ -616,6 +716,11 @@ private fun AutoTuningSection(
                 onClick = { confirmReset = true },
             )
         }
+    }
+
+    if (engine.autoEqEnabled) {
+        Spacer(Modifier.height(12.dp))
+        AutoEqCurveCard(engine.autoEqBaselineBands, engine.effectiveEq.songDb)
     }
 
     if (confirmReset && device != null) {
@@ -684,10 +789,6 @@ private fun EqualizerSection(
                 onIntent(SoundIntent.SetEqualizerEnabled(!enabled))
             },
         )
-    }
-
-    if (match?.applied == true && baseline.isNotEmpty()) {
-        AutoEqCurveCard(baseline)
     }
 
     Column(Modifier.graphicsLayer { alpha = contentAlpha }) {
@@ -765,13 +866,57 @@ private fun EqualizerSection(
 }
 
 @Composable
-private fun AutoEqCurveCard(bands: List<EqBand>) {
+private fun AutoEqStatusBlock(activity: AutoEqActivity, engine: AudioEngineState) {
+    val lowStyle = activity.styleConfidence < AutoEqTuning.MIN_STYLE_CONFIDENCE
+    Column(Modifier.padding(horizontal = ROW_INSET, vertical = 12.dp)) {
+        Text(
+            text = activity.statusText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (activity.bypassed || activity.reason == AutoEqReason.ERROR) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        Spacer(Modifier.height(4.dp))
+        val styleLabel = if (lowStyle) stringResource(R.string.sound_auto_style_low) else activity.style.label
+        val confidence = (activity.styleConfidence * 100f).toInt().coerceIn(0, 100)
+        Text(
+            text = stringResource(R.string.sound_auto_style, styleLabel, confidence),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (activity.reason == AutoEqReason.ACTIVE) {
+            val pending = activity.consecutiveWindowsOverThreshold
+            val since = activity.timeSinceLastChangeMs
+            val tail = if (since >= 0L) " | ${since / 1000}s since last change" else ""
+            Text(
+                text = "Offsets ${activity.finalOffsetsDb.joinToString(", ") { it.toString().take(5) }} dB" +
+                    " | pending windows: $pending$tail",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (engine.autoTarget == AutoEqTarget.BY_STYLE && lowStyle) {
+            Text(
+                text = stringResource(R.string.sound_auto_style_fallback),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoEqCurveCard(bands: List<EqBand>, overlayDb: List<Float> = emptyList()) {
     val description = stringResource(R.string.sound_autoeq_curve_description)
     SettingsGroup(
         header = stringResource(R.string.sound_autoeq_curve),
         footer = stringResource(R.string.sound_autoeq_curve_footer),
     ) {
         val lineColor = MaterialTheme.colorScheme.primary
+        val overlayColor = MaterialTheme.colorScheme.secondary
         val centerColor = MaterialTheme.colorScheme.outline
         Canvas(
             modifier = Modifier
@@ -786,8 +931,11 @@ private fun AutoEqCurveCard(bands: List<EqBand>) {
             for (i in 0..samples) {
                 val fraction = i.toFloat() / samples
                 val hz = 20f * (1000f).pow(fraction)
-                val db = ParametricEq.responseDb(bands, hz)
+                val db = if (bands.isEmpty()) 0f else ParametricEq.responseDb(bands, hz)
                 values[i] = db
+                if (abs(db) > maxAbs) maxAbs = abs(db)
+            }
+            for (db in overlayDb) {
                 if (abs(db) > maxAbs) maxAbs = abs(db)
             }
             val limit = maxAbs.coerceAtLeast(3f) * 1.15f
@@ -805,6 +953,15 @@ private fun AutoEqCurveCard(bands: List<EqBand>) {
                 if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             drawPath(path, lineColor, style = Stroke(width = 2.dp.toPx()))
+            if (overlayDb.size >= 2) {
+                val overlayPath = Path()
+                overlayDb.forEachIndexed { index, db ->
+                    val x = size.width * index / (overlayDb.size - 1)
+                    val y = midY - (db / limit) * (size.height / 2f)
+                    if (index == 0) overlayPath.moveTo(x, y) else overlayPath.lineTo(x, y)
+                }
+                drawPath(overlayPath, overlayColor, style = Stroke(width = 2.dp.toPx()))
+            }
         }
     }
 }

@@ -35,8 +35,21 @@ interface EnginePreferenceStore {
     fun setAutoEqEnabled(enabled: Boolean)
     fun autoStrength(): Float
     fun setAutoStrength(percent: Float)
+    /** Live Auto-EQ range cap in dB (3 default, up to 6 advanced). */
+    fun autoRangeDb(): Float = AutoEqTuning.DEFAULT_RANGE_DB
+    fun setAutoRangeDb(db: Float) {}
+    /** Live Auto-EQ target choice. */
+    fun autoTarget(): AutoEqTarget = AutoEqTarget.NEUTRAL
+    fun setAutoTarget(target: AutoEqTarget) {}
     fun learnedTasteEnabled(): Boolean
     fun setLearnedTasteEnabled(enabled: Boolean)
+    /** Live song adaptation is its own layer; old stores follow auto-EQ. */
+    fun songAdaptationEnabled(): Boolean = autoEqEnabled()
+    fun setSongAdaptationEnabled(enabled: Boolean) {
+        setAutoEqEnabled(enabled)
+    }
+    /** True once the listener has switched song adaptation themselves. */
+    fun songAdaptationExplicitlySet(): Boolean = false
 }
 
 class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
@@ -61,12 +74,34 @@ class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
     }
 
     override fun autoStrength(): Float {
-        val stored = runCatching { prefs.getFloat("auto_strength", 50f) }.getOrDefault(50f)
-        return if (stored.isFinite()) stored.coerceIn(0f, 100f) else 50f
+        val def = AutoEqTuning.DEFAULT_INTENSITY_PERCENT
+        val stored = runCatching { prefs.getFloat("auto_strength", def) }.getOrDefault(def)
+        return if (stored.isFinite()) stored.coerceIn(0f, 100f) else def
     }
 
     override fun setAutoStrength(percent: Float) {
         prefs.edit().putFloat("auto_strength", percent.coerceIn(0f, 100f)).apply()
+    }
+
+    override fun autoRangeDb(): Float {
+        val def = AutoEqTuning.DEFAULT_RANGE_DB
+        val stored = runCatching { prefs.getFloat("auto_range_db", def) }.getOrDefault(def)
+        return if (stored.isFinite()) stored.coerceIn(AutoEqTuning.MIN_RANGE_DB, AutoEqTuning.MAX_RANGE_DB) else def
+    }
+
+    override fun setAutoRangeDb(db: Float) {
+        prefs.edit().putFloat(
+            "auto_range_db",
+            db.coerceIn(AutoEqTuning.MIN_RANGE_DB, AutoEqTuning.MAX_RANGE_DB),
+        ).apply()
+    }
+
+    override fun autoTarget(): AutoEqTarget = runCatching {
+        AutoEqTarget.valueOf(prefs.getString("auto_target", AutoEqTarget.NEUTRAL.name) ?: AutoEqTarget.NEUTRAL.name)
+    }.getOrDefault(AutoEqTarget.NEUTRAL)
+
+    override fun setAutoTarget(target: AutoEqTarget) {
+        prefs.edit().putString("auto_target", target.name).apply()
     }
 
     override fun learnedTasteEnabled(): Boolean =
@@ -75,4 +110,15 @@ class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
     override fun setLearnedTasteEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("learned_taste_enabled", enabled).apply()
     }
+
+    override fun songAdaptationEnabled(): Boolean = runCatching {
+        prefs.getBoolean("song_adaptation_enabled", autoEqEnabled())
+    }.getOrDefault(false)
+
+    override fun setSongAdaptationEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("song_adaptation_enabled", enabled).apply()
+    }
+
+    override fun songAdaptationExplicitlySet(): Boolean =
+        runCatching { prefs.contains("song_adaptation_enabled") }.getOrDefault(false)
 }

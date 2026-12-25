@@ -13,7 +13,7 @@ data class AutoEqFilter(
     val q: Float,
 )
 
-/** A filter dropped because the profile asked for more than ten bands. */
+/** A filter dropped because the profile asked for more than fifteen bands. */
 data class DroppedAutoEqFilter(
     val filterNumber: Int,
     val type: String,
@@ -70,7 +70,7 @@ data class AutoEqIndexEntry(
  *
  * Other filter types (LPQ, HSQ, LSQ, HPQ, NO, ...) are collected into
  * [AutoEqParseResult.unsupportedFilters] instead of being silently ignored.
- * Filters beyond [ParametricEq.MAX_BANDS] are reduced to the ten with the
+ * Filters beyond [ParametricEq.MAX_EQ_BANDS] are reduced to the 15 with the
  * largest audible effect and listed in [AutoEqParseResult.droppedFilters].
  */
 object AutoEqParser {
@@ -134,11 +134,11 @@ object AutoEqParser {
             filters.add(filter)
         }
 
-        val (kept, dropped) = if (numbered.size > ParametricEq.MAX_BANDS) {
+        val (kept, dropped) = if (numbered.size > ParametricEq.MAX_EQ_BANDS) {
             val scored = numbered.map { (number, filter) ->
                 Triple(number, filter, effectScore(filter))
             }
-            val keep = scored.sortedByDescending { it.third }.take(ParametricEq.MAX_BANDS)
+            val keep = scored.sortedByDescending { it.third }.take(ParametricEq.MAX_EQ_BANDS)
             val keepNumbers = keep.map { it.first }.toSet()
             val droppedList = scored
                 .filter { it.first !in keepNumbers }
@@ -150,7 +150,7 @@ object AutoEqParser {
                         gainDb = filter.gainDb,
                         q = filter.q,
                         effectScore = score,
-                        reason = "over 10-band limit; kept the filters with larger audible effect",
+                        reason = "over 15-band limit; kept the filters with larger audible effect",
                     )
                 }
             filters.clear()
@@ -191,7 +191,7 @@ object AutoEqParser {
      * Audible effect estimate: mean absolute magnitude of this filter's
      * response over 20 Hz-20 kHz on a log grid, in dB. Broad shelves score
      * higher than narrow bells of the same gain, which is what matters when
-     * choosing ten filters to keep.
+     * choosing fifteen filters to keep.
      */
     fun effectScore(filter: AutoEqFilter): Float {
         var sum = 0f

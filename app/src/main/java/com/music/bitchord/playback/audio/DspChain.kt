@@ -64,6 +64,21 @@ class DspChain(
         loudnessStage,
     )
 
+    /** Audio-thread telemetry and adaptive quality state; no allocations in process(). */
+    val metrics: DspMetrics = DspMetrics(stages.size)
+
+    /** Adaptive guard: trigger when a block uses more than this share of its real-time budget. */
+    var adaptiveBudgetPercent: Int = 70
+
+    /** Number of consecutive over-budget blocks before quality is reduced. */
+    var adaptiveConsecutiveBlocks: Int = 8
+
+    /** Test hook: when > 0, overrides the computed threshold (in nanoseconds). */
+    var adaptiveBudgetOverrideNanos: Long = 0L
+
+    /** Disables the adaptive guard; used by tests that need full quality. */
+    var adaptiveGuardEnabled: Boolean = true
+
     @Volatile
     var settings: DspSettings = DspSettings.DEFAULT
         private set
@@ -135,6 +150,14 @@ class DspChain(
                 if (stereoBypass) active.convolver.copy(enabled = false) else active.convolver,
             )
         }
+        // The convolver is the heaviest stage: when it runs alongside Warmth,
+        // keep Warmth at 2x oversampling to leave CPU headroom. An adaptive
+        // reduction stays in force after the convolver is switched off.
+        val adaptive2x = metrics.qualityReductionMask and QualityReduction.WARMTH_2X != 0
+        if (!adaptive2x && analogWarmth.isActive) {
+            val wanted = if (convolver.isActive) 2 else 4
+            if (analogWarmth.oversamplingFactor != wanted) analogWarmth.setOversamplingFactor(wanted)
+        }
         // Widener and BS2B crossfeed are mutually exclusive; crossfeed wins.
         guardStage(8) { spatial.enabled = active.widenerEnabled && !crossfeedOn && !stereoBypass }
         settings = value
@@ -143,6 +166,13 @@ class DspChain(
     override fun configure(sampleRate: Int, channelCount: Int) {
         this.currentSampleRate = sampleRate
         this.currentChannelCount = channelCount
+        metrics.sampleRate = sampleRate
+        metrics.reset(stages.size)
+        // Keep an earlier adaptive quality reduction across a format change:
+        // the device is still slow, and Warmth keeps its 2x factor.
+        if (analogWarmth.isActive && metrics.qualityReductionMask and QualityReduction.WARMTH_2X != 0) {
+            analogWarmth.setOversamplingFactor(2)
+        }
         // A format change re-configures every healthy stage; a stage that
         // throws is marked failed and skipped instead of throwing again.
         for (i in stages.indices) guardStage(i) { stages[i].configure(sampleRate, channelCount) }
@@ -156,10 +186,15 @@ class DspChain(
 
     override fun process(block: AudioBlock) {
         if (block.frameCount == 0) return
+        val blockStart = System.nanoTime()
+        val frames = block.frameCount
+        val sr = currentSampleRate
+        val budget = if (sr > 0) frames.toLong() * 1_000_000_000L / sr else 0L
 
         for (i in stages.indices) {
             if (failed[i]) continue
             val stage = stages[i]
+            val stageStart = System.nanoTime()
             try {
                 if (stage === loudnessStage) {
                     // Evaluate after the shaping stages have processed this block:
@@ -176,15 +211,69 @@ class DspChain(
                         convolverActive = convolver.isActive,
                         crossfeedActive = crossfeed.isActive,
                     )
+                    // Count over-0 dBFS samples arriving at the limiter.
+                    val channels = block.channelCount
+                    val sampleLimit = minOf(frames * channels, block.samples.size)
+                    var over = 0L
+                    var si = 0
+                    while (si < sampleLimit) {
+                        val v = block.samples[si]
+                        if (v > 1f || v < -1f) over++
+                        si++
+                    }
+                    if (over > 0L) metrics.overSamples.addAndGet(over)
                 }
                 stage.process(block)
             } catch (t: Throwable) {
                 // A failing stage is switched off for good; every other stage
                 // and the untouched audio path continue.
                 failed[i] = true
+                metrics.stageFailed.set(i, 1)
                 reportStage(stage.id, t)
             }
+            val stageNanos = System.nanoTime() - stageStart
+            metrics.recordStage(i, stageNanos)
         }
+        val afterLoudness = loudness.gainReductionDb
+        if (stageIsHealthy(stages.indexOf(loudnessStage))) {
+            metrics.limiterReductionDb = afterLoudness
+            if (afterLoudness < metrics.limiterMaxReductionDb) {
+                metrics.limiterMaxReductionDb = afterLoudness
+            }
+        }
+        val totalNanos = System.nanoTime() - blockStart
+        metrics.recordBlock(totalNanos)
+        metrics.budgetNanos = budget
+        metrics.lastBlockFrames = frames
+        updateAdaptiveGuard(totalNanos, budget)
+    }
+
+    private fun stageIsHealthy(index: Int): Boolean = index >= 0 && index < failed.size && !failed[index]
+
+    /** No allocation: only compares counters and flips quality flags. */
+    private fun updateAdaptiveGuard(totalNanos: Long, budgetNanos: Long) {
+        if (!adaptiveGuardEnabled || budgetNanos <= 0L) return
+        val limit = if (adaptiveBudgetOverrideNanos > 0L) {
+            adaptiveBudgetOverrideNanos
+        } else {
+            budgetNanos * adaptiveBudgetPercent / 100
+        }
+        val run = if (totalNanos > limit) metrics.overBudgetRun() + 1 else 0
+        metrics.setOverBudgetRun(run)
+        metrics.adaptiveBlocksOverBudget = run
+        if (run < adaptiveConsecutiveBlocks) return
+        metrics.setOverBudgetRun(0)
+        metrics.adaptiveBlocksOverBudget = 0
+        var mask = metrics.qualityReductionMask
+        // One step per trigger: 4x -> 2x Warmth first, then the IR length.
+        if (analogWarmth.isActive && analogWarmth.oversamplingFactor > 2) {
+            analogWarmth.setOversamplingFactor(2)
+            mask = mask or QualityReduction.WARMTH_2X
+        } else if (convolver.isActive && (mask and QualityReduction.CONVOLVER_IR_1S) == 0) {
+            convolver.setQualityReduced(true)
+            mask = mask or QualityReduction.CONVOLVER_IR_1S
+        }
+        if (mask != metrics.qualityReductionMask) metrics.qualityReductionMask = mask
     }
 
     /** True when any stage that changes samples is active (used for 16-bit dither). */
@@ -240,6 +329,7 @@ class DspChain(
             loudnessTrebleGainDb = loudnessCompensation.trebleGainDb,
             subBassRouteHint = subBassRouteHint,
             anyStageActive = anyActive,
+            qualityReductions = QualityReduction.labels(metrics.qualityReductionMask),
         )
     }
 

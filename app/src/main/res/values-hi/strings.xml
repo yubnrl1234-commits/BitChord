@@ -1903,4 +1903,17 @@
     <string name="chat_unavailable_closed">Chat isn\'t available on this server.</string>
     <string name="chat_unread_badge">%1$d unread</string>
     <string name="listen_together_chat_err_encryption_unavailable">This server does not support encrypted chat.</string>
+    <string name="equalizer_15_band">%1$s Hz band, %2$s dB. Double-tap to reset.</string>
+    <string name="equalizer_15_curve">15-band response preview</string>
+    <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
+    <string name="equalizer_15_header">15-band graphic EQ</string>
+    <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
+    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
+    <string name="equalizer_combined">Combined EQ</string>
+    <string name="equalizer_combined_curve">Combined response with layer overlays</string>
+    <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
+    <string name="equalizer_preamp">Auto pre-amp %1$.1f dB</string>
+    <string name="equalizer_view">Equalizer view</string>
+    <string name="equalizer_view_15">15-band</string>
+    <string name="equalizer_view_simple">Simple</string>
 </resources>

@@ -44,7 +44,7 @@ class DeviceTasteRepositoryTest {
         assertTrue(file.isFile)
         assertFalse("temp file must be renamed away", java.io.File(filesDir, "eq_profiles/$key.json.tmp").exists())
         val text = file.readText()
-        assertTrue(text.contains("\"schemaVersion\":1"))
+        assertTrue(text.contains("\"schemaVersion\":2"))
         assertFalse("raw MAC-like address must never be in the file name", file.name.contains("A4"))
 
         val loaded = repo.load(key)
@@ -67,6 +67,55 @@ class DeviceTasteRepositoryTest {
         val model = DeviceTasteModel("usb_a")
         repo.saveNow("usb_a", model.exportState().copy(deviceKey = "usb_b"))
         assertNull(repo.load("usb_a"))
+        repo.close()
+    }
+
+    @Test
+    fun `v1 taste file loads and is migrated onto fifteen bands`() {
+        val filesDir = Files.createTempDirectory("bitchord_taste_v1").toFile()
+        val repo = DeviceTasteRepository(filesDir)
+        val key = "usb_dac"
+        val dir = java.io.File(filesDir, "eq_profiles").apply { mkdirs() }
+        val weights = (0 until 10 * 11).joinToString(",") { "0.25" }
+        val cov = (0 until 11 * 11).joinToString(",") { "0.0" }
+        java.io.File(dir, "$key.json").writeText(
+            """{"schemaVersion":1,"deviceKey":"$key","weights":[$weights],"covariance":[$cov],""" +
+                """"sampleCount":4,"adjustmentCount":4,"confidence":0.5,"lastAutoEqChangeMs":-1,"lastVolumeDropAppliedMs":-1}"""
+        )
+        val loaded = repo.load(key)
+        assertNotNull(loaded)
+        assertEquals(1, loaded!!.schemaVersion)
+        val model = DeviceTasteModel(key)
+        assertTrue("restore failed: schema=${loaded.schemaVersion} key=${loaded.deviceKey} w=${loaded.weights.size} c=${loaded.covariance.size}", model.restore(loaded))
+        assertEquals(2, DeviceTasteState.SCHEMA_VERSION)
+        assertEquals(15 * 16, model.exportState().weights.size)
+        assertEquals(0, repo.errorCount)
+        repo.close()
+    }
+
+    @Test
+    fun `corrupt empty and future files reset only that device without throwing`() {
+        val filesDir = Files.createTempDirectory("bitchord_taste_bad").toFile()
+        val repo = DeviceTasteRepository(filesDir)
+        val dir = java.io.File(filesDir, "eq_profiles").apply { mkdirs() }
+        val goodKey = "good_device"
+        val good = DeviceTasteModel(goodKey)
+        repeat(6) { good.onManualEqChange(FloatArray(15), FloatArray(15) { 1f }) }
+        repo.saveNow(goodKey, good.exportState())
+
+        for ((key, text) in listOf(
+            "corrupt" to "not json at all {{{",
+            "empty" to "",
+            "future" to """{"schemaVersion":99,"deviceKey":"future","weights":[]}""",
+        )) {
+            java.io.File(dir, "$key.json").writeText(text)
+            assertNull(repo.load(key))
+            assertFalse("bad file for $key must be reset", java.io.File(dir, "$key.json").exists())
+        }
+        assertTrue(repo.errorCount >= 3)
+        val stillThere = repo.load(goodKey)
+        assertNotNull("other devices must not be touched", stillThere)
+        assertEquals(goodKey, stillThere!!.deviceKey)
         repo.close()
     }
 }

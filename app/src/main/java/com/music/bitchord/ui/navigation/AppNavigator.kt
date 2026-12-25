@@ -71,6 +71,9 @@ sealed interface AppRoute {
 
     /** The Equalizer's list of preset curves. */
     data object EqualizerPresets : AppRoute
+
+    /** Hidden Audio diagnostics page (seven taps on the Settings version row). */
+    data object AudioDiagnostics : AppRoute
 }
 
 /**

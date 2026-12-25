@@ -45,6 +45,16 @@ class ImpulseConvolverRenderer(val sampleRate: Int) : ConvolverBackend {
         }
     }
 
+    override fun setMaxIrSeconds(seconds: Float) {
+        val h = handle
+        if (h != 0L) try { nativeSetMaxIrSeconds(h, seconds) } catch (_: Throwable) { }
+    }
+
+    override fun setQualityReduced(reduced: Boolean) {
+        val h = handle
+        if (h != 0L) try { nativeSetQualityReduced(h, reduced) } catch (_: Throwable) { }
+    }
+
     /** Reserved yaw hook for a future HRIR renderer; no audio effect today. */
     override fun setYaw(degrees: Float) {
         val h = handle
@@ -88,7 +98,20 @@ class ImpulseConvolverRenderer(val sampleRate: Int) : ConvolverBackend {
     }
 
     companion object {
-        val available: Boolean = runCatching { System.loadLibrary("bitchord_convolver") }.isSuccess
+        /**
+         * The native library loads from the system path on Android. Unit tests
+         * on a Linux host compile the same C++ sources and pass the library
+         * path in this system property; when it is absent nothing changes.
+         */
+        val available: Boolean = runCatching {
+            val hostPath = System.getProperty("bitchord.host.native")
+            if (!hostPath.isNullOrBlank()) {
+                System.load(hostPath)
+                true
+            } else {
+                System.loadLibrary("bitchord_convolver")
+            }
+        }.isSuccess
 
         @JvmStatic private external fun nativeCreate(sampleRate: Int): Long
         @JvmStatic private external fun nativeDestroy(handle: Long)
@@ -97,6 +120,8 @@ class ImpulseConvolverRenderer(val sampleRate: Int) : ConvolverBackend {
         @JvmStatic private external fun nativeIrFrames(handle: Long): Int
         @JvmStatic private external fun nativeSetYaw(handle: Long, degrees: Float)
         @JvmStatic private external fun nativeYaw(handle: Long): Float
+        @JvmStatic private external fun nativeSetMaxIrSeconds(handle: Long, seconds: Float)
+        @JvmStatic private external fun nativeSetQualityReduced(handle: Long, reduced: Boolean)
         @JvmStatic private external fun nativeClear(handle: Long)
         @JvmStatic private external fun nativeProcess(
             handle: Long,

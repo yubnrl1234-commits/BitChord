@@ -13,8 +13,14 @@ import kotlin.math.roundToInt
  * Not implemented here on purpose; the default provider returns null.
  */
 interface TrackContextProvider {
-    /** Genre metadata for [mediaId], or null when unknown. */
+    /** Genre/tag metadata for [mediaId], or null when unknown. */
     fun genreFor(mediaId: String): String?
+
+    /** Existing per-track analysis features for [mediaId], or null when none exist yet. */
+    fun featuresFor(mediaId: String): TrackFeatureSnapshot? = null
+
+    /** Existing per-track vocal likelihood, when the analyzer has one. */
+    fun vocalProbabilityFor(mediaId: String): Float? = null
 
     companion object {
         val NONE: TrackContextProvider = object : TrackContextProvider {
@@ -29,27 +35,53 @@ interface TrackContextProvider {
  * Each window compares the smoothed tonal vector against [targetCurveDb]
  * (ten octave bands, dB relative to mean). The requested band offset is
  * `(target - measured) * strength`, hard-clamped to +/-[maxAdjustmentDb]
- * (3 dB). A change is only accepted after [consecutiveWindows] consecutive
- * windows ask for more than [hysteresisDb] (0.5 dB) of movement. Gliding the
- * result over ~300 ms is done by the controller on the control side.
+ * (3 dB default, 6 dB advanced). A change is only accepted after
+ * [consecutiveWindows] consecutive windows ask for more than [hysteresisDb]
+ * (0.5 dB) of movement. All constants live in [AutoEqTuning]. Gliding the
+ * result over about 300 ms is done on the control side.
  */
 class AutoEqPolicy(
-    strengthPercent: Float = 50f,
-    private val targetCurveDb: FloatArray = FloatArray(BANDS),
-    private val maxAdjustmentDb: Float = DEFAULT_MAX_ADJUSTMENT_DB,
-    private val hysteresisDb: Float = DEFAULT_HYSTERESIS_DB,
-    private val consecutiveWindows: Int = DEFAULT_CONSECUTIVE_WINDOWS,
+    strengthPercent: Float = AutoEqTuning.DEFAULT_INTENSITY_PERCENT,
+    private var targetCurveDb: FloatArray = FloatArray(BANDS),
+    maxAdjustmentDb: Float = AutoEqTuning.DEFAULT_RANGE_DB,
+    private val hysteresisDb: Float = AutoEqTuning.DEADBAND_DB,
+    private val consecutiveWindows: Int = AutoEqTuning.CONSECUTIVE_WINDOWS,
 ) {
     private val appliedOffsets = FloatArray(BANDS)
     private val pendingOffsets = FloatArray(BANDS)
     private val pendingCount = IntArray(BANDS)
+    private val rawOffsets = FloatArray(BANDS)
+    private val desiredOffsets = FloatArray(BANDS)
     private var strength = (strengthPercent / 100f).coerceIn(0f, 1f)
+    private var maxAdjustment = maxAdjustmentDb.coerceIn(0f, AutoEqTuning.MAX_RANGE_DB)
 
     fun setStrengthPercent(percent: Float) {
         strength = (percent / 100f).coerceIn(0f, 1f)
     }
 
+    /** Alias used by the UI. */
+    fun setIntensityPercent(percent: Float) = setStrengthPercent(percent)
+
     val strengthPercent: Float get() = strength * 100f
+
+    /** Replaces the target curve (ten octave bands, dB relative to mean). */
+    fun setTargetCurve(curve: FloatArray) {
+        targetCurveDb = FloatArray(BANDS) { i -> curve.getOrElse(i) { 0f } }
+    }
+
+    fun targetCurveDb(): FloatArray = targetCurveDb.copyOf()
+
+    /** Sets the range cap in dB and clamps any offsets already applied. */
+    fun setRangeDb(db: Float) {
+        maxAdjustment = db.coerceIn(0f, AutoEqTuning.MAX_RANGE_DB)
+        for (i in 0 until BANDS) {
+            appliedOffsets[i] = appliedOffsets[i].coerceIn(-maxAdjustment, maxAdjustment)
+            desiredOffsets[i] = desiredOffsets[i].coerceIn(-maxAdjustment, maxAdjustment)
+            if (abs(desiredOffsets[i] - appliedOffsets[i]) <= hysteresisDb) pendingCount[i] = 0
+        }
+    }
+
+    fun rangeDb(): Float = maxAdjustment
 
     /**
      * Feeds one smoothed tonal vector (ten bands, dB relative to mean) and
@@ -59,14 +91,16 @@ class AutoEqPolicy(
     fun update(tonalRelativeDb: FloatArray): FloatArray {
         if (tonalRelativeDb.size < BANDS) return appliedOffsets.copyOf()
         for (i in 0 until BANDS) {
-            val desired = ((targetCurveDb[i] - tonalRelativeDb[i]) * strength)
-                .coerceIn(-maxAdjustmentDb, maxAdjustmentDb)
+            val raw = targetCurveDb[i] - tonalRelativeDb[i]
+            rawOffsets[i] = raw
+            val desired = (raw * strength).coerceIn(-maxAdjustment, maxAdjustment)
+            desiredOffsets[i] = desired
             val delta = desired - appliedOffsets[i]
             if (abs(delta) > hysteresisDb) {
                 pendingOffsets[i] = desired
                 pendingCount[i]++
                 if (pendingCount[i] >= consecutiveWindows) {
-                    appliedOffsets[i] = desired.coerceIn(-maxAdjustmentDb, maxAdjustmentDb)
+                    appliedOffsets[i] = desired
                     pendingCount[i] = 0
                 }
             } else {
@@ -79,19 +113,41 @@ class AutoEqPolicy(
 
     fun currentOffsets(): FloatArray = appliedOffsets.copyOf()
 
+    /** Raw `target - measured` from the last update, before intensity/range. */
+    fun rawOffsets(): FloatArray = rawOffsets.copyOf()
+
+    /** Desired offsets after intensity and range, before hysteresis. */
+    fun desiredOffsets(): FloatArray = desiredOffsets.copyOf()
+
+    fun pendingWindows(): IntArray = pendingCount.copyOf()
+
+    fun maxPendingWindows(): Int = pendingCount.maxOrNull() ?: 0
+
+    /** True when nothing is applied and every request is inside the deadband. */
+    fun withinDeadband(): Boolean {
+        for (i in 0 until BANDS) {
+            if (abs(appliedOffsets[i]) >= 0.01f) return false
+            if (pendingCount[i] > 0) return false
+            if (abs(desiredOffsets[i] - appliedOffsets[i]) > hysteresisDb) return false
+        }
+        return true
+    }
+
     /** Immediately forces the applied offsets to zero (auto-EQ off or device change). */
     fun reset() {
         appliedOffsets.fill(0f)
         pendingOffsets.fill(0f)
         pendingCount.fill(0)
+        rawOffsets.fill(0f)
+        desiredOffsets.fill(0f)
     }
 
     companion object {
-        const val BANDS = 10
-        const val DEFAULT_MAX_ADJUSTMENT_DB = 3f
-        const val DEFAULT_HYSTERESIS_DB = 0.5f
-        const val DEFAULT_CONSECUTIVE_WINDOWS = 3
-        const val DEFAULT_EMA_SECONDS = 12f
+        const val BANDS = AutoEqTuning.BANDS
+        const val DEFAULT_MAX_ADJUSTMENT_DB = AutoEqTuning.DEFAULT_RANGE_DB
+        const val DEFAULT_HYSTERESIS_DB = AutoEqTuning.DEADBAND_DB
+        const val DEFAULT_CONSECUTIVE_WINDOWS = AutoEqTuning.CONSECUTIVE_WINDOWS
+        const val DEFAULT_EMA_SECONDS = AutoEqTuning.EMA_SECONDS
         val FLAT_TARGET_DB: FloatArray = FloatArray(BANDS)
     }
 }
@@ -156,7 +212,7 @@ object EqBandComposer {
     /**
      * Final engine curve: baseline bands (or user bands when there is no
      * baseline) plus one combined correction curve on the ten octave centres,
-     * with user bands folded in. The result is capped at ten bands.
+     * with user bands folded in. The result is capped at fifteen bands.
      */
     fun composeEngineBands(
         userBands: List<EqBand>,

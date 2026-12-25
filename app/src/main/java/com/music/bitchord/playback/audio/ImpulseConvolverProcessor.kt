@@ -12,8 +12,10 @@ import java.io.File
  *
  * The WAV file named by [ConvolverSettings.irPath] is read and handed to the
  * native partitioned-FFT backend on the control side; the native backend
- * decodes, resamples to the configured sample rate, peak-normalizes and caps
- * the IR, and reports its latency. No allocation happens in [process].
+ * decodes, resamples to the configured sample rate, energy-normalizes the IR
+ * with a peak cap, truncates it to the active length cap (1 s by default,
+ * 2 s when [ConvolverSettings.allowLongIr] is set), and reports its latency.
+ * No allocation happens in [process].
  *
  * Only user-supplied WAV IRs are supported. No HRIR dataset is bundled, so
  * there is no binaural HRIR mode; [setYaw] is a hook only.
@@ -34,9 +36,15 @@ class ImpulseConvolverProcessor(
     private var sampleRate: Int = 48_000
     private var channelCount: Int = 0
     private var loadedPath: String = ""
+    private var loadedLongIr: Boolean = false
     private var loadedBytes: ByteArray? = null
     private val retired = ArrayList<ConvolverBackend>()
     private var wasActive: Boolean = false
+
+    /** True after the adaptive guard capped the active IR to one second. */
+    @Volatile
+    var qualityReduced: Boolean = false
+        private set
 
     /** Non-fatal failures of the convolver (IR read, native backend); never throws. */
     var onError: ((Throwable) -> Unit)? = null
@@ -65,24 +73,38 @@ class ImpulseConvolverProcessor(
     fun applySettings(value: ConvolverSettings) {
         settings = value
         val path = value.irPath.trim()
-        if (path == loadedPath) return
+        val longIr = value.allowLongIr
+        if (path == loadedPath && longIr == loadedLongIr) return
+        val samePath = path == loadedPath && loadedBytes != null
         if (path.isEmpty() || !value.enabled) {
             // Drop the current IR; reading is deferred until the path is
             // enabled, and re-applying the same path later will load it.
             loadedPath = ""
+            loadedLongIr = longIr
             loadedBytes = null
             rebuildBackend()
             return
         }
         loadedPath = path
-        loadedBytes = try {
-            File(path).readBytes()
-        } catch (t: Throwable) {
-            // Missing or unreadable IR: leave the stage disabled and report it.
-            report(t)
-            null
+        loadedLongIr = longIr
+        loadedBytes = if (samePath) {
+            loadedBytes
+        } else {
+            try {
+                File(path).readBytes()
+            } catch (t: Throwable) {
+                // Missing or unreadable IR: leave the stage disabled and report it.
+                report(t)
+                null
+            }
         }
         rebuildBackend()
+    }
+
+    /** Audio-thread-safe: caps the convolver to the first second of the IR. */
+    fun setQualityReduced(reduced: Boolean) {
+        qualityReduced = reduced
+        backend?.setQualityReduced(reduced)
     }
 
     fun configure(sampleRate: Int, channelCount: Int) {
@@ -152,6 +174,9 @@ class ImpulseConvolverProcessor(
             runCatching { created.close() }
             return
         }
+        // Default IR cap is 1 s; 2 s only when explicitly requested.
+        runCatching { created.setMaxIrSeconds(if (loadedLongIr) 2f else 1f) }
+        runCatching { created.setQualityReduced(qualityReduced) }
         val frames = try {
             created.loadWavIr(bytes, sampleRate)
         } catch (t: Throwable) {

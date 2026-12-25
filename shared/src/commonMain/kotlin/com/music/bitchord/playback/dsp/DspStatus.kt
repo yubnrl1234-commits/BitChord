@@ -26,6 +26,8 @@ data class DspStatus(
     /** True when the active route can usually reproduce sub-60 Hz content. */
     val subBassRouteHint: Boolean = false,
     val anyStageActive: Boolean = false,
+    /** Adaptive quality reductions active for this chain (empty when none). */
+    val qualityReductions: List<String> = emptyList(),
 ) {
     fun stage(id: String): StageStatus? = stages.firstOrNull { it.id == id }
 }

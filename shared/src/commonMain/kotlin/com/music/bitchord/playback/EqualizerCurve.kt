@@ -144,10 +144,21 @@ class EqCurve private constructor(
             EqCurve(gainsDb, qs, preampFor(gainsDb, qs))
 
         /**
-         * Builds a parametric curve of up to ten free-form bands. The pre-amp
-         * is the full negative of the summed response's largest positive gain.
+         * Builds a parametric curve of up to [ParametricEq.MAX_EQ_BANDS]
+         * free-form bands. The pre-amp is the full negative of the summed
+         * response's largest positive gain after capping to the engine budget.
          */
         fun ofBands(bands: List<EqBand>): EqCurve {
+            val capped = ParametricEq.sanitizeAll(bands)
+            return ofBandsWithPreamp(capped, ParametricEq.autoPreampDb(capped))
+        }
+
+        /**
+         * Builds a parametric curve of up to fifteen bands with an explicit
+         * pre-amp. Used by the layer composer, which already computed the
+         * pre-amp from the total summed response.
+         */
+        fun ofBandsWithPreamp(bands: List<EqBand>, preampDb: Float): EqCurve {
             val clean = ParametricEq.sanitizeAll(bands)
             val count = clean.size
             val legacyGains = FloatArray(EqLayout.SLOTS)
@@ -170,7 +181,7 @@ class EqCurve private constructor(
             return EqCurve(
                 gainsDb = legacyGains,
                 qs = legacyQs,
-                preampDb = ParametricEq.autoPreampDb(clean),
+                preampDb = if (preampDb.isFinite()) preampDb.coerceAtMost(0f) else 0f,
                 bandTypes = types,
                 bandFreqsHz = freqs,
                 bandGainsDb = gains,
@@ -181,7 +192,7 @@ class EqCurve private constructor(
     }
 }
 
-/** Free-form parametric curve of up to ten bands. */
+/** Free-form parametric curve of up to fifteen bands. */
 fun parametricCurve(bands: List<EqBand>): EqCurve = EqCurve.ofBands(bands)
 
 private fun FilterKind.toBandType(): EqBandType = when (this) {

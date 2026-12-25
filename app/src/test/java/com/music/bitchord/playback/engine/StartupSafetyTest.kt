@@ -295,8 +295,9 @@ class StartupSafetyTest {
         })
         for (key in keys) {
             assertNull("corrupt file '$key' must load as null", repo.load(key))
+            assertFalse("corrupt file '$key' must be reset", File(dir, "$key.json").exists())
         }
-        assertTrue(repo.listDeviceKeys().containsAll(keys))
+        assertTrue(repo.listDeviceKeys().isEmpty())
         repo.close()
     }
 }

@@ -18,11 +18,11 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * 10-band parametric equaliser, balance trim and pre-amp.
+ * Parametric equaliser (up to [ParametricEq.MAX_EQ_BANDS] bands), balance trim and pre-amp.
  *
  * ## Bands
  *
- * Up to [ParametricEq.MAX_BANDS] free-form bands arrive in an [EqCurve]:
+ * Up to [ParametricEq.MAX_EQ_BANDS] free-form bands arrive in an [EqCurve]:
  * peaking bells, low shelves and high shelves, each with its own frequency,
  * gain and Q. Legacy curves built from the fixed [EqLayout] slots are mapped
  * into the same representation at construction, so old settings and presets
@@ -57,7 +57,7 @@ import kotlin.math.tan
 class EqualizerProcessor : BaseAudioProcessor() {
 
     /** What the processor is aiming at. Swapped whole, never mutated in place. */
-    private class Tuning(val curve: EqCurve, val balance: Float) {
+    private class Tuning(val curve: EqCurve, val balance: Float, val glideMs: Int = 0) {
         companion object {
             val OFF = Tuning(EqCurve.FLAT, 0f)
         }
@@ -106,6 +106,10 @@ class EqualizerProcessor : BaseAudioProcessor() {
     var isShaping: Boolean = false
         private set
 
+    /** Active sections in the last processed sub-block (diagnostics/tests). */
+    internal var activeSectionCount: Int = 0
+        private set
+
     /**
      * Aims the equaliser. Called from whoever owns the settings, not from the
      * audio thread; nothing here is read until the next sub-block boundary.
@@ -115,8 +119,8 @@ class EqualizerProcessor : BaseAudioProcessor() {
      * every other change instead of cutting the current curve out from under a
      * playing track.
      */
-    fun setTuning(enabled: Boolean, curve: EqCurve, balance: Float) {
-        target = if (enabled) Tuning(curve, balance.coerceIn(-1f, 1f)) else Tuning.OFF
+    fun setTuning(enabled: Boolean, curve: EqCurve, balance: Float, glideMs: Int = 0) {
+        target = if (enabled) Tuning(curve, balance.coerceIn(-1f, 1f), glideMs.coerceAtLeast(0)) else Tuning.OFF
     }
 
     val isEnabled: Boolean
@@ -168,6 +172,7 @@ class EqualizerProcessor : BaseAudioProcessor() {
             val subBlock = min(remaining, GLIDE_FRAMES)
             glideTowards(tuning)
             val active = prepareSections(tuning)
+            activeSectionCount = active
             prepareChannelGains()
 
             for (f in 0 until subBlock) {
@@ -243,6 +248,7 @@ class EqualizerProcessor : BaseAudioProcessor() {
             val block = min(remaining, GLIDE_FRAMES)
             glideTowards(tuning)
             val active = prepareSections(tuning)
+            activeSectionCount = active
             prepareChannelGains()
 
             repeat(block) {
@@ -293,27 +299,36 @@ class EqualizerProcessor : BaseAudioProcessor() {
     private fun glideTowards(tuning: Tuning) {
         val curve = tuning.curve
         val count = curve.bandCount
+        val rate = rateFor(tuning.glideMs)
         for (i in 0 until BANDS) {
             if (i < count) {
                 currentTypes[i] = curve.bandTypes[i]
-                currentGainDb[i] = linearGlide(currentGainDb[i], curve.bandGainsDb[i])
-                currentFreqHz[i] = geometricGlide(currentFreqHz[i], curve.bandFreqsHz[i].coerceAtLeast(MIN_HZ))
-                currentQ[i] = geometricGlide(currentQ[i], curve.bandQs[i].coerceAtLeast(MIN_Q))
+                currentGainDb[i] = linearGlide(currentGainDb[i], curve.bandGainsDb[i], rate)
+                currentFreqHz[i] = geometricGlide(currentFreqHz[i], curve.bandFreqsHz[i].coerceAtLeast(MIN_HZ), rate)
+                currentQ[i] = geometricGlide(currentQ[i], curve.bandQs[i].coerceAtLeast(MIN_Q), rate)
             } else {
-                currentGainDb[i] = linearGlide(currentGainDb[i], 0f)
+                currentGainDb[i] = linearGlide(currentGainDb[i], 0f, rate)
             }
         }
-        currentPreampDb = linearGlide(currentPreampDb, curve.preampDb)
-        currentBalance = linearGlide(currentBalance, tuning.balance)
+        currentPreampDb = linearGlide(currentPreampDb, curve.preampDb, rate)
+        currentBalance = linearGlide(currentBalance, tuning.balance, rate)
     }
 
-    private fun linearGlide(current: Float, target: Float): Float =
-        current + (target - current) * GLIDE_RATE
+    /** Per-sub-block fraction: default fast glide, or timed settle in [glideMs]. */
+    private fun rateFor(glideMs: Int): Float {
+        if (glideMs <= 0 || sampleRate <= 0) return GLIDE_RATE
+        val tauSeconds = (glideMs / 1000f) / 3f
+        val rate = 1.0 - exp(-GLIDE_FRAMES.toDouble() / (sampleRate * tauSeconds))
+        return rate.toFloat().coerceIn(0.001f, 1f)
+    }
 
-    private fun geometricGlide(current: Float, target: Float): Float {
+    private fun linearGlide(current: Float, target: Float, rate: Float): Float =
+        current + (target - current) * rate
+
+    private fun geometricGlide(current: Float, target: Float, rate: Float): Float {
         val from = ln(current.coerceAtLeast(MIN_Q))
         val to = ln(target.coerceAtLeast(MIN_Q))
-        return exp(from + (to - from) * GLIDE_RATE)
+        return exp(from + (to - from) * rate)
     }
 
     private fun isFlat(tuning: Tuning): Boolean {
@@ -441,7 +456,7 @@ class EqualizerProcessor : BaseAudioProcessor() {
     companion object {
         private const val TAG = "BitChordEqualizer"
 
-        private const val BANDS = ParametricEq.MAX_BANDS
+        private const val BANDS = ParametricEq.MAX_EQ_BANDS
 
         private const val TYPE_PEAK = 0
         private const val TYPE_LOW_SHELF = 1

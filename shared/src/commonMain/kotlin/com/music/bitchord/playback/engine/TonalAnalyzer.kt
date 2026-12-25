@@ -6,7 +6,7 @@ import kotlin.math.exp
 /**
  * Turns raw octave-band levels from an analysis window into a smoothed tonal
  * vector: ten band levels in dB relative to their mean, smoothed with a
- * roughly 12-second EMA. Silence and paused state are ignored; track changes
+ * roughly 10-second EMA. Silence and paused state are ignored; track changes
  * call [reset].
  *
  * Pure Kotlin, control side only.
@@ -80,7 +80,7 @@ class TonalAnalyzer(
 
     companion object {
         const val BANDS = 10
-        const val DEFAULT_EMA_SECONDS = 12f
+        const val DEFAULT_EMA_SECONDS = AutoEqTuning.EMA_SECONDS
         /** Band levels are dBFS-ish energy dB; below this the window is silence. */
         const val DEFAULT_SILENCE_FLOOR_DB = -65f
         private const val MAX_RELATIVE_DB = 40f

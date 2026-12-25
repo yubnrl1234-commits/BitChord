@@ -213,6 +213,9 @@ class PrecisionAudioSink(
                     isPrecisionActive = true
                     publishLoopFormat(sampleRate, channelCount, true)
                     publishTelemetry(encoding, targetEncoding)
+                    if (isAudible()) {
+                        AudioDiagnostics.outputEncoding = "${encoding.name} -> ${targetEncoding.name}"
+                    }
                     logConfig(
                         precisionActive = true,
                         inputEncoding = encoding.name,

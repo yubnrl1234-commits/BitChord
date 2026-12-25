@@ -13,6 +13,7 @@ import com.music.bitchord.playback.dsp.TransientDesignerSettings
 import com.music.bitchord.playback.dsp.WarmthModel
 import com.music.bitchord.playback.engine.AudioEngineState
 import com.music.bitchord.playback.engine.AutoEqProfileSummary
+import com.music.bitchord.playback.engine.AutoEqTarget
 import com.music.bitchord.playback.engine.DeviceCategory
 import kotlin.math.abs
 
@@ -289,6 +290,9 @@ sealed interface SoundIntent {
 
     data class SetAutoEqEnabled(val enabled: Boolean) : SoundIntent
     data class SetAutoStrength(val percent: Float) : SoundIntent
+    data class SetAutoRangeDb(val db: Float) : SoundIntent
+    data class SetAutoTarget(val target: AutoEqTarget) : SoundIntent
+    data class SetAutoEqCompare(val active: Boolean) : SoundIntent
     data class SetLearnedTasteEnabled(val enabled: Boolean) : SoundIntent
     data object ResetLearnedTaste : SoundIntent
     data object RefreshProfiles : SoundIntent

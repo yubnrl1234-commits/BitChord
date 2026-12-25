@@ -9,7 +9,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -45,12 +47,15 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
@@ -59,8 +64,13 @@ import com.music.bitchord.R
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.EqualizerMode
 import com.music.bitchord.playback.AudioOutputStatus
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.ParametricEq
 import com.music.bitchord.playback.EqualizerPreset
+import com.music.bitchord.playback.EffectiveEq
+import com.music.bitchord.playback.EqLayer
+import com.music.bitchord.playback.engine.AudioEngineBus
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
 import java.util.Locale
@@ -101,7 +111,10 @@ fun EqualizerScreen(
     val balance by AppSettings.equalizerBalance.collectAsStateWithLifecycle()
     val bands by AppSettings.equalizerBands.collectAsStateWithLifecycle()
     val preset by AppSettings.equalizerPreset.collectAsStateWithLifecycle()
+    val bands15 by AppSettings.equalizer15Bands.collectAsStateWithLifecycle()
+    val view15 by AppSettings.equalizer15View.collectAsStateWithLifecycle()
     val outputStatus by AudioOutputStatus.current.collectAsStateWithLifecycle()
+    val effectiveEq by AudioEngineBus.effectiveEq.collectAsStateWithLifecycle()
 
     val haptics = rememberHaptics()
 
@@ -135,6 +148,23 @@ fun EqualizerScreen(
             )
         }
 
+        // One screen for all four layers: the composed curve, its layer
+        // overlays and one independent switch per layer.
+        if (effectiveEq.gridHz.isNotEmpty()) {
+            CombinedEqCard(
+                effective = effectiveEq,
+                onToggleLayer = { layer, checked ->
+                    haptics.play(if (checked) Haptic.ToggleOn else Haptic.ToggleOff)
+                    when (layer) {
+                        EqLayer.USER -> AppSettings.setEqualizerEnabled(checked)
+                        EqLayer.HEADPHONE -> AudioEngineBus.setAutoEqEnabled(checked)
+                        EqLayer.SONG -> AudioEngineBus.setSongAdaptationEnabled(checked)
+                        EqLayer.LEARNED -> AudioEngineBus.setLearnedTasteEnabled(checked)
+                    }
+                },
+            )
+        }
+
         // Off, the whole apparatus below reads as unavailable rather than
         // merely idle. Each control is told so itself rather than having its
         // touches swallowed by a layer above: the pad and the faders all claim
@@ -149,15 +179,56 @@ fun EqualizerScreen(
         )
         Column(modifier = Modifier.graphicsLayer { alpha = settingsAlpha }) {
             Spacer(Modifier.height(18.dp))
-            SegmentedControl(
-                options = EqualizerMode.entries.map { it.localizedLabel() },
-                selectedIndex = EqualizerMode.entries.indexOf(mode),
-                onSelect = { AppSettings.setEqualizerMode(EqualizerMode.entries[it]) },
-                enabled = enabled,
-                modifier = Modifier.padding(horizontal = GROUP_INSET),
-            )
+            SettingsGroup(
+                header = stringResource(R.string.equalizer_view),
+                footer = if (view15) stringResource(R.string.equalizer_15_slider_hint) else null,
+            ) {
+                SegmentedControl(
+                    options = listOf(
+                        stringResource(R.string.equalizer_view_simple),
+                        stringResource(R.string.equalizer_view_15),
+                    ),
+                    selectedIndex = if (view15) 1 else 0,
+                    onSelect = { AppSettings.setEqualizer15View(it == 1) },
+                    enabled = true,
+                    modifier = Modifier.padding(horizontal = GROUP_INSET),
+                )
+            }
 
-            when (mode) {
+            if (view15) {
+                SettingsGroup {
+                    SettingsRow(
+                        icon = SfIcons.GraphicEq,
+                        title = stringResource(R.string.equalizer_preset),
+                        value = preset.localizedLabel(),
+                        onClick = onOpenPresets,
+                        enabled = enabled,
+                    )
+                }
+                SettingsGroup(
+                    header = stringResource(R.string.equalizer_15_header),
+                    footer = stringResource(R.string.equalizer_15_footer),
+                ) {
+                    Grid15CurvePreview(
+                        bands = bands15,
+                        contentDescription = stringResource(R.string.equalizer_15_curve),
+                    )
+                    RowDivider()
+                    Grid15Sliders(
+                        bands = bands15,
+                        enabled = enabled,
+                        onChange = { AppSettings.setEqualizer15Bands(it) },
+                    )
+                    RowDivider()
+                    DestructiveRow(
+                        label = stringResource(R.string.equalizer_reset),
+                        enabled = enabled,
+                    ) {
+                        haptics.play(Haptic.Select)
+                        AppSettings.setEqualizer15Bands(List(EqGrid15.BANDS) { 0f })
+                    }
+                }
+            } else when (mode) {
                 EqualizerMode.DYNAMIC -> {
                     SettingsGroup(
                         header = stringResource(R.string.equalizer_tone),
@@ -268,6 +339,125 @@ fun EqualizerScreen(
         }
 
         Spacer(Modifier.height(32.dp))
+    }
+}
+
+// ---- Combined curve and layer switches --------------------------------------
+
+/**
+ * The one view of the whole equaliser: the composed response on the fixed
+ * log-frequency grid, with each of the four layers drawable as an overlay,
+ * an independent switch per layer, and the short description from the UI
+ * model. The same [EffectiveEq] object drives the audio engine.
+ */
+@Composable
+internal fun CombinedEqCard(
+    effective: EffectiveEq,
+    onToggleLayer: (EqLayer, Boolean) -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val combinedColor = MaterialTheme.colorScheme.onBackground
+    val centerColor = MaterialTheme.colorScheme.outline
+    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+    val description = stringResource(R.string.equalizer_combined_curve)
+    SettingsGroup(
+        header = stringResource(R.string.equalizer_combined),
+        footer = effective.resetNotice,
+    ) {
+        Text(
+            text = stringResource(R.string.equalizer_combined_footer),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = ROW_INSET, vertical = 10.dp),
+        )
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp)
+                .padding(horizontal = ROW_INSET, vertical = 10.dp)
+                .semantics { contentDescription = description },
+        ) {
+            var maxAbs = 12f
+            for (v in effective.combinedDb) if (abs(v) > maxAbs) maxAbs = abs(v)
+            for (v in effective.appliedDb) if (abs(v) > maxAbs) maxAbs = abs(v)
+            for (layer in effective.layers) {
+                for (v in layer.responseDb) if (abs(v) > maxAbs) maxAbs = abs(v)
+            }
+            val limit = maxAbs.coerceAtMost(24f) * 1.15f
+            val plotWidth = size.width
+            val plotHeight = size.height
+
+            // Zero line and a few frequency guides (100 Hz, 1 kHz, 10 kHz).
+            drawLine(centerColor, Offset(0f, plotHeight / 2f), Offset(plotWidth, plotHeight / 2f), 1.dp.toPx())
+            for (hz in floatArrayOf(100f, 1_000f, 10_000f)) {
+                val fraction = (kotlin.math.ln(hz / 20.0) / kotlin.math.ln(1_000.0)).toFloat()
+                val x = plotWidth * fraction
+                drawLine(gridColor, Offset(x, 0f), Offset(x, plotHeight), 1.dp.toPx())
+            }
+
+            // Layer overlays first, combined curve on top.
+            for (layer in effective.layers) {
+                val color = when (layer.layer) {
+                    EqLayer.HEADPHONE -> Color(0xFF5B8DEF)
+                    EqLayer.USER -> primary
+                    EqLayer.SONG -> Color(0xFFF2A93B)
+                    EqLayer.LEARNED -> Color(0xFF4CAF50)
+                }
+                val curveColor = if (layer.enabled) color else color.copy(alpha = 0.3f)
+                drawEqResponse(layer.responseDb, curveColor, 1.4.dp.toPx(), limit)
+            }
+            drawEqResponse(effective.combinedDb, combinedColor, 2.2.dp.toPx(), limit)
+        }
+        Text(
+            text = stringResource(R.string.equalizer_preamp, effective.preampDb),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = ROW_INSET, vertical = 4.dp),
+        )
+        if (effective.approximation.happened) {
+            Text(
+                text = effective.approximation.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = ROW_INSET, vertical = 6.dp),
+            )
+        }
+        RowDivider()
+        effective.layers.forEachIndexed { index, info ->
+            SettingsRow(
+                title = info.title,
+                subtitle = info.description,
+                trailing = {
+                    IosSwitch(
+                        checked = info.enabled,
+                        onCheckedChange = { onToggleLayer(info.layer, it) },
+                    )
+                },
+            )
+            if (index != effective.layers.lastIndex) RowDivider()
+        }
+    }
+}
+
+private fun DrawScope.drawEqResponse(
+    values: List<Float>,
+    color: Color,
+    stroke: Float,
+    limitDb: Float,
+) {
+    if (values.size < 2) return
+    val w = size.width
+    val h = size.height
+    val step = w / (values.size - 1)
+    for (i in 0 until values.size - 1) {
+        val y0 = h / 2f - values[i].coerceIn(-limitDb, limitDb) / limitDb * (h / 2f)
+        val y1 = h / 2f - values[i + 1].coerceIn(-limitDb, limitDb) / limitDb * (h / 2f)
+        drawLine(
+            color = color,
+            start = Offset(step * i, y0),
+            end = Offset(step * (i + 1), y1),
+            strokeWidth = stroke,
+        )
     }
 }
 
@@ -651,6 +841,246 @@ private fun BandFader(
     }
 }
 
+/** Combined 15-band response preview above the sliders. */
+@Composable
+private fun Grid15CurvePreview(
+    bands: List<Float>,
+    contentDescription: String,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val centerColor = MaterialTheme.colorScheme.outline
+    val values = remember(bands) {
+        val bandsList = EqGrid15.bands(bands)
+        List(73) { i ->
+            val fraction = i / 72f
+            val hz = 20f * Math.pow(1000.0, fraction.toDouble()).toFloat()
+            ParametricEq.responseDb(bandsList, hz)
+        }
+    }
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(96.dp)
+            .padding(horizontal = ROW_INSET, vertical = 10.dp)
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        drawLine(centerColor, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 1.dp.toPx())
+        drawEqResponse(values, primary, 2.dp.toPx(), 12f)
+    }
+}
+
+/** 15 compact vertical sliders; portrait scrolls sideways, wide layouts show all 15. */
+@Composable
+internal fun Grid15Sliders(
+    bands: List<Float>,
+    enabled: Boolean,
+    onChange: (List<Float>) -> Unit,
+) {
+    val scroll = rememberScrollState()
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val showAll = maxWidth >= 600.dp
+        if (showAll) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ROW_INSET - 4.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                EqGrid15.CENTERS_HZ.forEachIndexed { index, hz ->
+                    Grid15BandColumn(
+                        index = index,
+                        hz = hz,
+                        bands = bands,
+                        enabled = enabled,
+                        onChange = onChange,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scroll)
+                    .padding(horizontal = ROW_INSET - 4.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.Start,
+            ) {
+                EqGrid15.CENTERS_HZ.forEachIndexed { index, hz ->
+                    Grid15BandColumn(
+                        index = index,
+                        hz = hz,
+                        bands = bands,
+                        enabled = enabled,
+                        onChange = onChange,
+                        modifier = Modifier.width(48.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Grid15BandColumn(
+    index: Int,
+    hz: Float,
+    bands: List<Float>,
+    enabled: Boolean,
+    onChange: (List<Float>) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = rememberHaptics()
+    val value = bands.getOrElse(index) { 0f }
+    val frequencyLabel = formatFrequency(hz)
+    val description = stringResource(
+        R.string.equalizer_15_band,
+        frequencyLabel,
+        formatGain(value),
+    )
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = formatGain(value),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (abs(value) < 0.05f) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(4.dp))
+        Grid15Fader(
+            value = value,
+            enabled = enabled,
+            description = description,
+            onChange = { updated ->
+                haptics.play(Haptic.Tick)
+                onChange(bands.toMutableList().also { it[index] = updated })
+            },
+            onReset = {
+                haptics.play(Haptic.Select)
+                onChange(bands.toMutableList().also { it[index] = 0f })
+            },
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = frequencyLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun Grid15Fader(
+    value: Float,
+    enabled: Boolean,
+    description: String,
+    onChange: (Float) -> Unit,
+    onReset: () -> Unit,
+) {
+    val trackColor = MaterialTheme.colorScheme.outline
+    val fillColor = MaterialTheme.colorScheme.primary
+    val knobColor = MaterialTheme.colorScheme.background
+    val range = EqGrid15.RANGE_DB
+    val latest by rememberUpdatedState(value)
+    val currentOnChange by rememberUpdatedState(onChange)
+    val currentOnReset by rememberUpdatedState(onReset)
+
+    Canvas(
+        modifier = Modifier
+            .width(48.dp)
+            .height(144.dp)
+            .semantics {
+                contentDescription = description
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                var lastUpTime = 0L
+                var lastUpX = 0f
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    var last = latest
+                    fun report(offset: Offset) {
+                        val inset = 12.dp.toPx()
+                        val usable = (size.height - inset * 2).coerceAtLeast(1f)
+                        val fraction = ((offset.y - inset) / usable).coerceIn(0f, 1f)
+                        val raw = (1f - fraction * 2f) * range
+                        val snapped = if (abs(raw) < ZERO_DETENT_DB) 0f else
+                            ((raw * 2f).roundToInt() / 2f).coerceIn(-range, range)
+                        if (abs(snapped - last) > 0.001f) {
+                            last = snapped
+                            currentOnChange(snapped)
+                        }
+                    }
+                    report(down.position)
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            val dt = change.uptimeMillis - lastUpTime
+                            if (dt in 0..viewConfiguration.doubleTapTimeoutMillis &&
+                                abs(change.position.x - lastUpX) < 64f
+                            ) {
+                                currentOnReset()
+                                lastUpTime = 0L
+                            } else {
+                                lastUpTime = change.uptimeMillis
+                                lastUpX = change.position.x
+                            }
+                            break
+                        }
+                        if (change.positionChanged()) {
+                            change.consume()
+                            report(change.position)
+                        }
+                    }
+                }
+            },
+    ) {
+        val inset = 12.dp.toPx()
+        val usable = size.height - inset * 2
+        val centreY = inset + usable / 2
+        val trackWidth = 4.dp.toPx()
+        val centreX = size.width / 2
+        val knobY = inset + usable * (1f - (value / range + 1f) / 2f)
+
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset(centreX - trackWidth / 2, inset),
+            size = Size(trackWidth, usable),
+            cornerRadius = CornerRadius(trackWidth / 2),
+        )
+        if (abs(value) > 0.05f) {
+            drawRoundRect(
+                color = fillColor,
+                topLeft = Offset(centreX - trackWidth / 2, minOf(centreY, knobY)),
+                size = Size(trackWidth, abs(centreY - knobY)),
+                cornerRadius = CornerRadius(trackWidth / 2),
+            )
+        }
+        drawLine(
+            color = trackColor.copy(alpha = 0.9f),
+            start = Offset(centreX - trackWidth, centreY),
+            end = Offset(centreX + trackWidth, centreY),
+            strokeWidth = 1.dp.toPx(),
+        )
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.18f),
+            radius = 9.dp.toPx() + 1.5f,
+            center = Offset(centreX, knobY + 1.5f),
+        )
+        drawCircle(color = knobColor, radius = 9.dp.toPx(), center = Offset(centreX, knobY))
+    }
+}
+
 /**
  * Half-decibel steps, with a wider one at zero.
  *
@@ -824,7 +1254,11 @@ fun EqualizerPresetPage(
             footer = null,
             enabled = { it != EqualizerPreset.CUSTOM },
         ) { preset ->
-            AppSettings.setEqualizerPreset(preset)
+            if (AppSettings.equalizer15View.value) {
+                AppSettings.setEqualizer15Preset(preset)
+            } else {
+                AppSettings.setEqualizerPreset(preset)
+            }
             onChosen()
         }
         Spacer(Modifier.height(32.dp))

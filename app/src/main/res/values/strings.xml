@@ -406,8 +406,21 @@
     <string name="equalizer_focused_footer">Drag left for a warmer sound and right for a brighter one; down scoops the middle, up brings it forward. Focused works on narrower stretches, so it changes less around what it moves.</string>
     <string name="equalizer_preset">Preset</string>
     <string name="equalizer_bands">Bands</string>
+    <string name="equalizer_view">Equalizer view</string>
+    <string name="equalizer_view_simple">Simple</string>
+    <string name="equalizer_view_15">15-band</string>
+    <string name="equalizer_15_header">15-band graphic EQ</string>
+    <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
+    <string name="equalizer_15_curve">15-band response preview</string>
+    <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
+    <string name="equalizer_15_band">%1$s Hz band, %2$s dB. Double-tap to reset.</string>
+    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
     <string name="equalizer_bands_footer">Moving a band leaves the preset behind and the curve becomes your own.</string>
     <string name="equalizer_reset">Reset all bands</string>
+    <string name="equalizer_combined">Combined EQ</string>
+    <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
+    <string name="equalizer_preamp">Auto pre-amp %1$.1f dB</string>
+    <string name="equalizer_combined_curve">Combined response with layer overlays</string>
     <string name="equalizer_balance">Balance</string>
     <string name="equalizer_balance_left">L</string>
     <string name="equalizer_balance_right">R</string>
@@ -1339,15 +1352,22 @@
     <string name="sound_autotuning_title" translatable="false">Auto-tuning</string>
     <string name="sound_adapt_each_song" translatable="false">Adapt to each song</string>
     <string name="sound_adapt_each_song_subtitle" translatable="false">Automatically adjusts tone as the song plays</string>
-    <string name="sound_strength" translatable="false">Strength</string>
+    <string name="sound_strength" translatable="false">Intensity</string>
     <string name="sound_learned_taste" translatable="false">Learned taste: %1$d adjustments</string>
     <string name="sound_learned_taste_subtitle" translatable="false">Learns from your EQ changes on this device</string>
     <string name="sound_learned_taste_reset" translatable="false">Reset for this headphone</string>
     <string name="sound_reset_confirm_title" translatable="false">Reset learned taste?</string>
     <string name="sound_reset_confirm_message" translatable="false">This removes the learned tone changes for %1$s. AutoEQ and your EQ stay as they are.</string>
     <string name="sound_reset_confirm_action" translatable="false">Reset</string>
-    <string name="sound_autoeq_curve" translatable="false">AutoEQ baseline</string>
-    <string name="sound_autoeq_curve_footer" translatable="false">Read-only correction applied for this headphone. Your equalizer is added on top.</string>
+    <string name="sound_auto_range" translatable="false">Range (Advanced up to 6 dB)</string>
+    <string name="sound_auto_target" translatable="false">Target</string>
+    <string name="sound_auto_compare" translatable="false">Hold to compare without Auto-EQ</string>
+    <string name="sound_auto_compare_active" translatable="false">Comparing - release to return</string>
+    <string name="sound_auto_style" translatable="false">Style: %1$s (%2$d%%)</string>
+    <string name="sound_auto_style_low" translatable="false">Neutral (low confidence)</string>
+    <string name="sound_auto_style_fallback" translatable="false">Style confidence is low, so the Neutral target is used.</string>
+    <string name="sound_autoeq_curve" translatable="false">EQ graph: baseline and live correction</string>
+    <string name="sound_autoeq_curve_footer" translatable="false">Primary line: headphone baseline. Second line: live song correction. Your equalizer is added on top.</string>
     <string name="sound_autoeq_curve_description" translatable="false">AutoEQ correction curve</string>
     <string name="sound_space" translatable="false">Space</string>
     <string name="sound_space_crossfeed" translatable="false">Crossfeed</string>
@@ -1961,4 +1981,7 @@
     <string name="crash_report_share" translatable="false">Share</string>
     <string name="crash_report_dismiss" translatable="false">Dismiss</string>
     <string name="crash_report_copied" translatable="false">Copied</string>
+    <string name="audio_diagnostics_title" translatable="false">Audio diagnostics</string>
+    <string name="audio_diagnostics_copy" translatable="false">Copy report</string>
+    <string name="audio_diagnostics_copied" translatable="false">Diagnostics copied</string>
 </resources>

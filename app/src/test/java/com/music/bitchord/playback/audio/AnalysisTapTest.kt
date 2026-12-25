@@ -100,16 +100,21 @@ class AnalysisTapTest {
             chain.process(block)
         }
         // Reflection boxes its return value and arguments; calibrate that fixed cost
-        // with an empty window so only allocations inside process() remain.
-        val overheadStart = allocatedBytes.invoke(bean) as Long
-        val overhead = (allocatedBytes.invoke(bean) as Long) - overheadStart
-        val before = allocatedBytes.invoke(bean) as Long
-        repeat(500) {
-            block.reset(512)
-            chain.process(block)
+        // with an empty window so only allocations inside process() remain. Take the
+        // minimum of several windows: a rare JVM safepoint/deopt event can allocate
+        // once in a window, while a leak inside process() allocates in every window.
+        val windows = LongArray(4) {
+            val overheadStart = allocatedBytes.invoke(bean) as Long
+            val overhead = (allocatedBytes.invoke(bean) as Long) - overheadStart
+            val before = allocatedBytes.invoke(bean) as Long
+            repeat(500) {
+                block.reset(512)
+                chain.process(block)
+            }
+            ((allocatedBytes.invoke(bean) as Long) - before) - overhead
         }
-        val allocated = ((allocatedBytes.invoke(bean) as Long) - before) - overhead
-        assertTrue("audio-path process() allocated $allocated bytes", allocated <= 0L)
+        val allocated = windows.min()
+        assertTrue("audio-path process() allocated $allocated bytes (windows ${windows.joinToString()})", allocated <= 0L)
     }
 
     @Test

@@ -27,7 +27,7 @@ class AutoEqCatalogTest {
         assertTrue(match.best!!.entry.name.lowercase().contains("hd 650"))
         val profile = catalog.profile(match.best!!.entry.id)
         assertTrue("matched profile parses", profile != null && profile.filters.isNotEmpty())
-        assertTrue("matched profile keeps at most 10 bands", profile!!.filters.size <= 10)
+        assertTrue("matched profile keeps at most 15 bands", profile!!.filters.size <= 15)
     }
 
     @Test

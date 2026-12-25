@@ -347,9 +347,10 @@ class FloatDspChainTest {
         chain.transition.open()
         chain.flush()
 
-        // Feed tiny sub-LSB float (1.0e-7)
+        // Feed tiny sub-LSB float (1.0e-7). The limiter's 5 ms look-ahead is
+        // active while spatial audio is on, so give the block more than that.
         val tinyVal = 1.0e-7f
-        val frames = 128
+        val frames = 512
         val block = AudioBlock(channelCount = 2, capacityFrames = frames)
         for (f in 0 until frames) {
             block.samples[f * 2] = tinyVal

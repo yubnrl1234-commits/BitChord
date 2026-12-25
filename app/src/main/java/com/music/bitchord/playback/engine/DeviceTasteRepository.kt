@@ -35,15 +35,40 @@ class DeviceTasteRepository(
     }
     private val pending = HashMap<String, Job>()
 
+    /** Number of load/save failures reported through [onError] (diagnostics/tests). */
+    var errorCount: Int = 0
+        private set
+
     private fun fileFor(deviceKey: String): File = File(directory, "${safeKey(deviceKey)}.json")
 
-    /** Blocking load; call from Dispatchers.IO. Returns null when absent or unreadable. */
+    /**
+     * Blocking load; call from Dispatchers.IO. Returns null when absent,
+     * corrupt, for another device, or for an unknown future schema. A corrupt
+     * or unsupported file is reset (deleted) for that one device and reported
+     * through [onError]; this never throws.
+     */
     fun load(deviceKey: String): DeviceTasteState? {
         val file = fileFor(deviceKey)
         if (!file.isFile) return null
-        return runCatching {
-            json.decodeFromString<DeviceTasteState>(file.readText())
-        }.getOrNull()?.takeIf { it.deviceKey == deviceKey }
+        val text = runCatching { file.readText() }.getOrElse { error ->
+            report(error)
+            runCatching { file.delete() }
+            return null
+        }
+        val state = runCatching {
+            json.decodeFromString<DeviceTasteState>(text)
+        }.getOrElse { error ->
+            report(error)
+            runCatching { file.delete() }
+            return null
+        }
+        if (state.deviceKey != deviceKey) return null
+        if (state.schemaVersion !in 1..DeviceTasteState.SCHEMA_VERSION) {
+            report(IllegalStateException("Unsupported taste schema ${state.schemaVersion} for $deviceKey"))
+            runCatching { file.delete() }
+            return null
+        }
+        return state
     }
 
     /** Debounced persist: repeated calls for one device coalesce. */
@@ -85,6 +110,7 @@ class DeviceTasteRepository(
     }
 
     private fun report(error: Throwable) {
+        errorCount++
         try {
             onError(error)
         } catch (_: Throwable) {

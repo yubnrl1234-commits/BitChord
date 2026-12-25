@@ -216,6 +216,7 @@ import com.music.bitchord.ui.components.GlobalProxyEditorAlert
 import com.music.bitchord.ui.components.SourceProxyEditorAlert
 import com.music.bitchord.ui.screens.SettingsCategory
 import com.music.bitchord.ui.screens.SettingsScreen
+import com.music.bitchord.ui.screens.AudioDiagnosticsScreen
 import com.music.bitchord.ui.screens.SourceEditorAlert
 import com.music.bitchord.ui.screens.SourcesScreen
 import com.music.bitchord.data.sources.TrackMatcher
@@ -3619,6 +3620,8 @@ private fun BitChordApp(
                                     navigator.push(AppRoute.SettingsSection(SettingsCategory.PLAYBACK))
                                 },
                             )
+                        } else if (pageRoute == AppRoute.AudioDiagnostics) {
+                            AudioDiagnosticsScreen(contentPadding = listPadding)
                         } else if (pageRoute == AppRoute.Equalizer) {
                             EqualizerScreen(
                                 contentPadding = listPadding,
@@ -3654,6 +3657,7 @@ private fun BitChordApp(
                                 onAccountScrobbling = { navigator.push(AppRoute.AccountScrobbling) },
                                 onEqualizer = { navigator.push(AppRoute.Equalizer) },
                                 onSound = { navigator.push(AppRoute.Sound) },
+                                onOpenAudioDiagnostics = { navigator.push(AppRoute.AudioDiagnostics) },
                                 onOpenReplay = {
                                     replayLandingPage = ReplayStoryPage.INTRO
                                     navigator.push(AppRoute.Replay)
@@ -7542,6 +7546,7 @@ private fun topBarTitleFor(
     AppRoute.DriveDevices -> stringResource(R.string.drive_devices_title)
     AppRoute.Equalizer -> stringResource(R.string.equalizer)
     AppRoute.Sound -> stringResource(R.string.sound_title)
+    AppRoute.AudioDiagnostics -> stringResource(R.string.audio_diagnostics_title)
     AppRoute.Settings -> stringResource(R.string.settings)
     is AppRoute.SettingsSection -> stringResource(route.category.title)
     is AppRoute.SettingsChoice -> stringResource(route.choice.title)

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.engine
 
+import com.music.bitchord.playback.EffectiveEq
 import com.music.bitchord.playback.EqBand
 
 /** Active output device as exposed to the engine state. */
@@ -73,10 +74,19 @@ data class AudioEngineState(
     /** Null when active; "bypassed: ..." when a bit-perfect mode or passthrough is active. */
     val engineBypassReason: String? = null,
     val autoEqEnabled: Boolean = true,
-    val autoStrengthPercent: Float = 50f,
+    /** Live song adaptation intensity (0..100 %). */
+    val autoStrengthPercent: Float = AutoEqTuning.DEFAULT_INTENSITY_PERCENT,
+    /** Live song adaptation range cap in dB. */
+    val autoRangeDb: Float = AutoEqTuning.DEFAULT_RANGE_DB,
+    /** Selected target for the live song layer. */
+    val autoTarget: AutoEqTarget = AutoEqTarget.NEUTRAL,
+    /** Observable "why is nothing changing?" state for live Auto-EQ. */
+    val autoEqActivity: AutoEqActivity = AutoEqActivity(),
     val learnedTasteEnabled: Boolean = true,
     /** Read-only AutoEQ baseline bands currently applied to the active device. */
     val autoEqBaselineBands: List<EqBand> = emptyList(),
+    /** The composed four-layer equaliser state and curve shown by the EQ screen. */
+    val effectiveEq: EffectiveEq = EffectiveEq(),
 ) {
     val isBypassed: Boolean get() = engineBypassReason != null
 }

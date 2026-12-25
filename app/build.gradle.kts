@@ -616,3 +616,48 @@ if (providers.gradleProperty("bitchord.bundleWear").orNull != "false" && findPro
         variant.sources.assets?.addGeneratedSourceDirectory(bundle, BundleWearApk::outputDir)
     }
 }
+
+// Host JVM tests use the real native convolver: compile the same C++ sources
+// with g++ on Linux when available. The test loads the library through the
+// `bitchord.host.native` system property; on other platforms it is skipped.
+val buildHostConvolver = tasks.register("buildHostConvolver") {
+    val outFile = layout.buildDirectory.file("host-native/libbitchord_convolver.so")
+    val repoRoot = rootProject.projectDir
+    val convSrc = File(repoRoot, "native/convolver/impulse_convolver.cpp")
+    val jniSrc = file("src/main/cpp/jni/impulse_convolver_jni.cpp")
+    inputs.files(convSrc, jniSrc)
+    outputs.file(outFile)
+    doLast {
+        val compiler = listOf("/usr/bin/g++", "/usr/local/bin/g++").firstOrNull { File(it).canExecute() }
+        if (compiler == null) {
+            logger.lifecycle("buildHostConvolver: g++ not found, skipping host build")
+            return@doLast
+        }
+        val out = outFile.get().asFile
+        out.parentFile.mkdirs()
+        val jdk = System.getProperty("java.home")
+        val cmd = listOf(
+            compiler,
+            "-O2", "-std=c++17", "-shared", "-fPIC", "-fno-fast-math",
+            "-I${File(repoRoot, "native")}",
+            "-I${File(repoRoot, "native/third_party")}",
+            "-I$jdk/include",
+            "-I$jdk/include/linux",
+            convSrc.absolutePath,
+            jniSrc.absolutePath,
+            "-o", out.absolutePath,
+        )
+        val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        val exit = process.waitFor()
+        if (exit != 0) error("buildHostConvolver failed ($exit):\n$output")
+    }
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    dependsOn(buildHostConvolver)
+    systemProperty(
+        "bitchord.host.native",
+        layout.buildDirectory.file("host-native/libbitchord_convolver.so").get().asFile.absolutePath,
+    )
+}

@@ -158,6 +158,8 @@ data class ConvolverSettings(
     /** Absolute path to a user-supplied WAV impulse response, or blank. */
     val irPath: String = "",
     val mixPercent: Float = DEFAULT_MIX_PERCENT,
+    /** False caps the IR at 1 s; true opts in to the 2 s maximum. */
+    val allowLongIr: Boolean = false,
 ) {
     val normalizedMix: Float get() = mixPercent.coerceIn(0f, 100f) / 100f
     val isActive: Boolean get() = enabled && irPath.isNotBlank() && normalizedMix > 0f

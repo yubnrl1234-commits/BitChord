@@ -1,11 +1,27 @@
 package com.music.bitchord.playback.engine
 
+import com.music.bitchord.playback.EffectiveEq
+import com.music.bitchord.playback.EqGrid15
+import com.music.bitchord.playback.engine.AutoEqActivity
+import com.music.bitchord.playback.engine.AutoEqReason
+import com.music.bitchord.playback.engine.AutoEqStyle
+import com.music.bitchord.playback.engine.AutoEqTarget
+import com.music.bitchord.playback.engine.AutoEqTargets
+import com.music.bitchord.playback.engine.AutoEqTuning
+import com.music.bitchord.playback.engine.StyleMatch
+import com.music.bitchord.playback.engine.StyleResolver
+import com.music.bitchord.playback.EqComposer
 import com.music.bitchord.playback.EqCurve
 import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqState
+import com.music.bitchord.playback.HeadphoneCorrectionLayer
+import com.music.bitchord.playback.LearnedTasteLayer
 import com.music.bitchord.playback.ParametricEq
+import com.music.bitchord.playback.SongAdaptationLayer
+import com.music.bitchord.playback.UserEqLayer
+import com.music.bitchord.playback.UserEqMode
 import com.music.bitchord.playback.audio.AnalysisTap
 import com.music.bitchord.playback.autoeq.AutoEqProfile
-import com.music.bitchord.playback.parametricCurve
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlinx.coroutines.CoroutineDispatcher
@@ -53,7 +69,15 @@ class AudioEngineController(
     private val _state = MutableStateFlow(AudioEngineState())
     val state: StateFlow<AudioEngineState> = _state.asStateFlow()
 
-    private var tuningApplier: ((Boolean, EqCurve, Float) -> Unit)? = null
+    /** Composed four-layer curve for the screen and the audio applier. */
+    private val _effectiveEq = MutableStateFlow(EqComposer.compose(EqState()))
+    val effectiveEq: StateFlow<EffectiveEq> = _effectiveEq.asStateFlow()
+
+    /** Single source of truth for the equaliser layers. */
+    private var eqState: EqState = EqState()
+    private var lastManualLearnerTarget: FloatArray? = null
+
+    private var tuningApplier: ((Boolean, EqCurve, Float, Int) -> Unit)? = null
 
     private var started = false
     private var deviceInitialized = false
@@ -73,11 +97,18 @@ class AudioEngineController(
     private val levelsScratch = FloatArray(BANDS)
     private var lastLearnedState = LearnedTasteState()
 
-    private var userEnabled = false
-    private var userCurve: EqCurve = EqCurve.FLAT
-    private var userBalance = 0f
     private var lastManualBands: List<Float>? = null
     private var userEqTouchedThisTrack = false
+
+    /** Live song adaptation: current track, style, compare and observable state. */
+    private var currentTrackId: String? = null
+    private var currentStyle: StyleMatch = StyleMatch()
+    private var compareActive = false
+    private var audioFlowing = false
+    private var lastPolicyChangeMs = -1L
+    private var autoEqError: String? = null
+    private val lastPolicyTargetScratch = FloatArray(BANDS)
+    private val lastLearnerScratch15 = FloatArray(EqGrid15.BANDS)
 
     private var bypassed = false
     private var bypassReason: String? = null
@@ -116,9 +147,28 @@ class AudioEngineController(
     // ---- Lifecycle ---------------------------------------------------------
 
     fun attachTuningApplier(applier: (enabled: Boolean, curve: EqCurve, balance: Float) -> Unit) {
+        tuningApplier = { enabled, curve, balance, _ -> applier(enabled, curve, balance) }
+        recomputeTuning()
+        publishState()
+    }
+
+    /** Timed variant: the fourth argument is the glide time in ms. */
+    fun attachTimedTuningApplier(applier: (enabled: Boolean, curve: EqCurve, balance: Float, glideMs: Int) -> Unit) {
         tuningApplier = applier
         recomputeTuning()
         publishState()
+    }
+
+    /** True when the live layer should run: Auto-EQ on and song layer on. */
+    private fun adaptationEnabled(): Boolean = prefs.autoEqEnabled() && prefs.songAdaptationEnabled()
+
+    private fun syncPolicyConfig() {
+        val target = prefs.autoTarget()
+        val curve = AutoEqTargets.targetDb(target, currentStyle.style, currentStyle.confidence)
+        curve.copyInto(lastPolicyTargetScratch)
+        policy.setTargetCurve(curve)
+        policy.setRangeDb(prefs.autoRangeDb())
+        policy.setIntensityPercent(prefs.autoStrength())
     }
 
     fun start() {
@@ -182,6 +232,10 @@ class AudioEngineController(
         policy.reset()
         appliedAutoOffsets.fill(0f)
         glideJob?.cancel()
+        audioFlowing = false
+        lastPolicyChangeMs = -1L
+        autoEqError = null
+        syncPolicyConfig()
 
         val key = identity?.deviceKey
         currentModel = key?.let {
@@ -207,7 +261,20 @@ class AudioEngineController(
                 try {
                     withContext(controlDispatcher) {
                         if (activeIdentity?.deviceKey == key && loaded != null) {
-                            currentModel?.restore(loaded)
+                            val restored = try {
+                                currentModel?.restore(loaded) == true
+                            } catch (t: Throwable) {
+                                report("taste_migration", t)
+                                false
+                            }
+                            if (!restored) {
+                                report(
+                                    "taste_migration",
+                                    IllegalStateException("Could not migrate taste state for $key"),
+                                )
+                                currentModel?.reset()
+                                tasteRepository?.resetDevice(key)
+                            }
                             recomputeTuning()
                             publishState()
                         }
@@ -223,43 +290,154 @@ class AudioEngineController(
 
     // ---- User EQ -----------------------------------------------------------
 
-    /** Both players' chains are fed only through here, so they always match. */
+    /**
+     * Legacy entry point: updates only the user layer with an already-built
+     * curve, leaving headphone correction, song adaptation and learned taste
+     * untouched. Both players are fed only through the composed result.
+     */
     fun setUserEq(enabled: Boolean, curve: EqCurve, balance: Float) {
-        userEnabled = enabled
-        userCurve = curve
-        userBalance = balance
+        eqState = eqState.copy(
+            user = eqState.user.copy(enabled = enabled, curveOverride = curve),
+            balance = balance.coerceIn(-1f, 1f),
+        )
         recomputeTuning()
+        publishState()
     }
 
-    /** A manual slider/preset change: strong ground truth for the learner. */
+    /**
+     * Updates only the user layer from the preset/tone/slider controls. The
+     * other three layers are never modified here.
+     */
+    fun setUserEqLayer(layer: UserEqLayer, balance: Float) {
+        eqState = eqState.copy(
+            user = layer,
+            balance = balance.coerceIn(-1f, 1f),
+        )
+        recomputeTuning()
+        publishState()
+    }
+
+    /**
+     * A manual slider/preset change: strong ground truth for the learner. The
+     * target is the user layer's response relative to the total curve at this
+     * moment, with the other layers subtracted, so live song adaptation that
+     * was active when the slider moved is not counted a second time.
+     */
     fun onManualEqChanged(bandsDb: List<Float>) {
         if (bypassed) return
         val previous = lastManualBands
         if (previous != null && previous == bandsDb) return
         lastManualBands = bandsDb.toList()
         userEqTouchedThisTrack = true
-        val model = currentModel ?: return
-        try {
-            model.onManualEqChange(lastTonalVector, manualBandsToOctaveOffsets(bandsDb))
-        } catch (t: Throwable) {
-            report("taste_learner", t)
-            return
+        eqState = eqState.copy(
+            user = if (bandsDb.size >= EqGrid15.BANDS) {
+                eqState.user.copy(
+                    mode = UserEqMode.MANUAL,
+                    grid15BandsDb = bandsDb.take(EqGrid15.BANDS),
+                    curveOverride = null,
+                )
+            } else {
+                eqState.user.copy(
+                    mode = UserEqMode.MANUAL,
+                    bandGainsDb = bandsDb.toList(),
+                    grid15BandsDb = emptyList(),
+                    curveOverride = null,
+                )
+            },
+        )
+        val feedback = EqComposer.manualUserFeedbackOctaveDb(eqState, bandsDb)
+        lastManualLearnerTarget = feedback.copyOf()
+        val model = currentModel
+        if (model != null) {
+            try {
+                model.onManualEqChange(learnerTonalInput15(), EqGrid15.interpolateFrom10(feedback))
+            } catch (t: Throwable) {
+                report("taste_learner", t)
+                recomputeTuning()
+                publishState()
+                return
+            }
+            persistTasteDebounced()
         }
         recomputeTuning()
-        persistTasteDebounced()
         publishState()
     }
 
+    /** Test visibility: octave target last sent to the learner for a slider move. */
+    internal fun lastManualLearnerTargetDb(): FloatArray? = lastManualLearnerTarget?.copyOf()
+
     // ---- Track / volume signals -------------------------------------------
 
-    /** A new track started: reset the tonal EMA and per-track touch flag. */
-    fun onTrackChanged() {
+    /**
+     * A new track started: reset the tonal EMA, pending policy and applied
+     * song offsets, then resolve the new track's style and re-warm. Called for
+     * ordinary transitions and for crossfade handoffs through
+     * [onTrackBecameCurrent].
+     */
+    fun onTrackChanged(trackId: String? = null) {
+        currentTrackId = trackId
         tonalAnalyzer.reset()
         lastTonalVector.fill(0f)
         tonalAvailable = false
+        audioFlowing = false
         userEqTouchedThisTrack = false
-        userEqTouchedThisTrack = false
+        lastPolicyChangeMs = -1L
+        policy.reset()
+        currentStyle = resolveStyleForTrack(null)
+        syncPolicyConfig()
+        glideAutoOffsets(FloatArray(BANDS))
+        recomputeTuning()
         publishState()
+    }
+
+    private fun resolveStyleForTrack(tonal: FloatArray?): StyleMatch {
+        val id = currentTrackId
+        val genre = id?.let {
+            try {
+                trackContext.genreFor(it)
+            } catch (t: Throwable) {
+                report("auto_style", t)
+                null
+            }
+        }
+        if (genre != null) return StyleResolver.resolve(genre, null, null, null)
+        if (tonal == null) return StyleMatch()
+        val features = id?.let {
+            try {
+                trackContext.featuresFor(it)
+            } catch (t: Throwable) {
+                report("auto_style", t)
+                null
+            }
+        }
+        val vocal = try {
+            id?.let { trackContext.vocalProbabilityFor(it) }
+        } catch (t: Throwable) {
+            report("auto_style", t)
+            null
+        } ?: features?.vocalProbability
+        return StyleResolver.resolve(
+            genre = null,
+            tonalDb = tonal,
+            bpm = features?.bpm,
+            energy = features?.energy,
+            lowBandEnergy = features?.lowBandEnergy,
+            vocalProbability = vocal,
+        )
+    }
+
+    /** 10-band tonal vector after the live layer: what the learner sees. */
+    private fun learnerTonalInput10(): FloatArray {
+        for (i in 0 until BANDS) lastPolicyTargetScratch[i] = lastTonalVector[i] + appliedAutoOffsets[i]
+        return lastPolicyTargetScratch
+    }
+
+    /** Same vector interpolated onto the 15-band grid the v2 learner uses. */
+    private fun learnerTonalInput15(): FloatArray {
+        val source = learnerTonalInput10()
+        val interpolated = EqGrid15.interpolateFrom10(source)
+        interpolated.copyInto(lastLearnerScratch15)
+        return lastLearnerScratch15
     }
 
     /**
@@ -271,7 +449,7 @@ class AudioEngineController(
         if (fractionPlayed < TRACK_COMPLETE_FRACTION || userEqTouchedThisTrack) return
         val model = currentModel ?: return
         try {
-            model.onTrackCompleted(lastTonalVector)
+            model.onTrackCompleted(learnerTonalInput15())
         } catch (t: Throwable) {
             report("taste_learner", t)
             return
@@ -312,21 +490,92 @@ class AudioEngineController(
                     report("taste_learner", t)
                 }
                 persistTasteDebounced()
-                policy.reset()
-                glideJob?.cancel()
-                appliedAutoOffsets.fill(0f)
+                resetAutoAdaptation()
             } else {
                 safeRefreshMatch()
+                tonalAnalyzer.reset()
+                lastTonalVector.fill(0f)
+                tonalAvailable = false
+                audioFlowing = false
+                policy.reset()
+                lastPolicyChangeMs = -1L
+                autoEqError = null
+                syncPolicyConfig()
             }
         }
         recomputeTuning()
         publishState()
     }
 
+    private fun resetAutoAdaptation() {
+        policy.reset()
+        glideJob?.cancel()
+        appliedAutoOffsets.fill(0f)
+        audioFlowing = false
+        lastPolicyChangeMs = -1L
+        tonalAnalyzer.reset()
+        lastTonalVector.fill(0f)
+        tonalAvailable = false
+    }
+
+    /** Live intensity 0..100 %. */
     fun setAutoStrength(percent: Float) {
         val clamped = percent.coerceIn(0f, 100f)
         prefs.setAutoStrength(clamped)
-        policy.setStrengthPercent(clamped)
+        policy.setIntensityPercent(clamped)
+        recomputeTuning()
+        publishState()
+    }
+
+    /** Range cap in dB, 3 default up to 6 advanced. */
+    fun setAutoRangeDb(db: Float) {
+        val clamped = db.coerceIn(AutoEqTuning.MIN_RANGE_DB, AutoEqTuning.MAX_RANGE_DB)
+        prefs.setAutoRangeDb(clamped)
+        policy.setRangeDb(clamped)
+        if (glideJob?.isActive != true) {
+            policy.currentOffsets().copyInto(appliedAutoOffsets)
+        }
+        recomputeTuning()
+        publishState()
+    }
+
+    /** Target choice for the live layer. */
+    fun setAutoTarget(target: AutoEqTarget) {
+        prefs.setAutoTarget(target)
+        syncPolicyConfig()
+        recomputeTuning()
+        publishState()
+    }
+
+    /** Compare: hold true to hear the track without the auto layers. */
+    fun setAutoEqCompare(active: Boolean) {
+        if (compareActive == active) return
+        compareActive = active
+        recomputeTuning(glideMsOverride = AutoEqTuning.COMPARE_SMOOTHING_MS)
+        publishState()
+    }
+
+    /** Toggles the live song adaptation layer without touching the other layers. */
+    fun setSongAdaptationEnabled(enabled: Boolean) {
+        if (prefs.songAdaptationEnabled() == enabled) {
+            recomputeTuning()
+            publishState()
+            return
+        }
+        prefs.setSongAdaptationEnabled(enabled)
+        if (!enabled) {
+            resetAutoAdaptation()
+        } else {
+            policy.reset()
+            tonalAnalyzer.reset()
+            lastTonalVector.fill(0f)
+            tonalAvailable = false
+            audioFlowing = false
+            lastPolicyChangeMs = -1L
+            autoEqError = null
+            syncPolicyConfig()
+        }
+        recomputeTuning()
         publishState()
     }
 
@@ -387,6 +636,10 @@ class AudioEngineController(
                 tonalAnalyzer.reset()
                 lastTonalVector.fill(0f)
                 tonalAvailable = false
+                audioFlowing = false
+                policy.reset()
+                appliedAutoOffsets.fill(0f)
+                lastPolicyChangeMs = -1L
             }
             try {
                 onBypassChanged(nowBypassed)
@@ -439,40 +692,82 @@ class AudioEngineController(
 
     private fun tick() {
         refreshRuntime()
-        if (bypassed || tonalDisabled || tickerDisabled) return
+        if (!adaptationEnabled()) {
+            if (audioFlowing) {
+                audioFlowing = false
+                publishState()
+            }
+            return
+        }
+        if (bypassed) {
+            publishState()
+            return
+        }
+        if (tonalDisabled || tickerDisabled) {
+            publishState()
+            return
+        }
         val tap = try {
             activeTapProvider()
         } catch (t: Throwable) {
             tonalDisabled = true
+            autoEqError = t.message ?: "tap unavailable"
             report("tonal_tap", t)
+            publishState()
             return
-        } ?: return
+        } ?: run {
+            if (audioFlowing) {
+                audioFlowing = false
+                publishState()
+            }
+            return
+        }
         // The player providers must run on the main thread (controlDispatcher);
         // a failure disables the ticker but keeps runtime state refreshing.
         val playing = try {
             isPlayingProvider()
         } catch (t: Throwable) {
             tickerDisabled = true
+            autoEqError = t.message ?: "player state unavailable"
             tickerJob?.cancel()
             report("engine_controller", t)
+            publishState()
             return
         }
-        if (!playing) return
+        if (!playing) {
+            // Pause or a silent player: report NO_AUDIO instead of returning
+            // without a trace, so the screen says why nothing is changing.
+            if (audioFlowing || lastActivityReason() != AutoEqReason.NO_AUDIO) {
+                audioFlowing = false
+                publishState()
+            }
+            return
+        }
         val levels = try {
             tap.readLevels(levelsScratch)
         } catch (t: Throwable) {
             tonalDisabled = true
+            autoEqError = t.message ?: "tap read failed"
             report("tonal_tap", t)
+            publishState()
             return
         }
-        if (!levels) return
+        if (!levels) {
+            audioFlowing = false
+            publishState()
+            return
+        }
         try {
             processAnalysisWindow(levelsScratch, TICK_SECONDS, paused = false)
         } catch (t: Throwable) {
             tonalDisabled = true
+            autoEqError = t.message ?: "analysis failed"
             report("tonal_learner", t)
+            publishState()
         }
     }
+
+    private fun lastActivityReason(): AutoEqReason = _state.value.autoEqActivity.reason
 
     /** Control-side handling of one 2-second analysis window. */
     internal fun processAnalysisWindow(
@@ -480,25 +775,44 @@ class AudioEngineController(
         dtSeconds: Float = TICK_SECONDS,
         paused: Boolean = false,
     ) {
-        if (bypassed) return
+        if (bypassed) {
+            audioFlowing = false
+            publishState()
+            return
+        }
+        if (!adaptationEnabled()) {
+            audioFlowing = false
+            publishState()
+            return
+        }
         val accepted = tonalAnalyzer.update(levelsDb, dtSeconds, paused)
-        if (!accepted) return
+        if (!accepted) {
+            audioFlowing = false
+            publishState()
+            return
+        }
+        audioFlowing = true
+        autoEqError = null
         tonalAnalyzer.copyTonalVector(lastTonalVector)
         tonalAvailable = true
 
-        if (prefs.autoEqEnabled() && baselineBands.isNotEmpty()) {
-            val target = policy.update(lastTonalVector)
-            var changed = false
-            for (i in 0 until BANDS) {
-                if (abs(target[i] - appliedAutoOffsets[i]) > 0.01f) {
-                    changed = true
-                    break
-                }
+        // Style uses metadata first; a centroid match needs the live tonal
+        // vector, so resolve again once the first window is in.
+        currentStyle = resolveStyleForTrack(lastTonalVector)
+        syncPolicyConfig()
+        val target = policy.update(lastTonalVector)
+        var changed = false
+        for (i in 0 until BANDS) {
+            if (abs(target[i] - appliedAutoOffsets[i]) > 0.01f) {
+                changed = true
+                break
             }
-            if (changed) {
-                currentModel?.onAutomaticEqChange(clockMs())
-                glideAutoOffsets(target)
-            }
+        }
+        if (changed) {
+            val now = clockMs()
+            lastPolicyChangeMs = now
+            currentModel?.onAutomaticEqChange(now)
+            glideAutoOffsets(target)
         }
         recomputeTuning()
         publishState()
@@ -529,47 +843,56 @@ class AudioEngineController(
 
     // ---- Composition -------------------------------------------------------
 
-    private fun recomputeTuning() {
-        val autoOn = prefs.autoEqEnabled()
-        val baseline = if (autoOn) baselineBands else emptyList()
+    private fun recomputeTuning(glideMsOverride: Int? = null) {
+        val autoOn = prefs.autoEqEnabled() && !compareActive
+        val learnedEnabled = prefs.learnedTasteEnabled() && !compareActive
+        val songEnabled = prefs.songAdaptationEnabled() && prefs.autoEqEnabled() && !compareActive
         val model = currentModel
-        val learnedEnabled = prefs.learnedTasteEnabled()
-        val learned = if (learnedEnabled && model != null) {
-            model.predictOffsets(lastTonalVector)
+        val learned = if (model != null) {
+            model.predictOffsets(learnerTonalInput15())
         } else {
-            LearnedOffsets(false, FloatArray(BANDS), model?.adjustmentCount ?: 0, model?.confidence ?: 0f, model?.sampleCount ?: 0)
-        }
-        val learnedActive = learnedEnabled && learned.active
-        val correction = FloatArray(BANDS)
-        for (i in 0 until BANDS) {
-            var o = if (autoOn) appliedAutoOffsets[i] else 0f
-            if (learnedActive) o += learned.offsetsDb[i]
-            correction[i] = o.coerceIn(-MAX_CORRECTION_DB, MAX_CORRECTION_DB)
-        }
-        var anyCorrection = false
-        for (i in 0 until BANDS) {
-            if (abs(correction[i]) >= 0.005f) {
-                anyCorrection = true
-                break
-            }
+            LearnedOffsets(false, FloatArray(EqGrid15.BANDS), 0, 0f, 0)
         }
         lastLearnedState = LearnedTasteState(
-            active = learnedActive,
+            active = learnedEnabled && learned.active,
             adjustmentCount = model?.adjustmentCount ?: 0,
             confidence = model?.confidence ?: 0f,
         )
+        var songActive = false
+        for (i in 0 until BANDS) {
+            if (abs(appliedAutoOffsets[i]) >= 0.01f) {
+                songActive = true
+                break
+            }
+        }
+        eqState = eqState.copy(
+            headphone = HeadphoneCorrectionLayer(
+                profileId = autoMatch.profileId,
+                profileName = autoMatch.profileName,
+                enabled = autoOn,
+                bands = baselineBands,
+            ),
+            song = SongAdaptationLayer(
+                enabled = songEnabled,
+                strengthPercent = prefs.autoStrength(),
+                offsetsDb = EqGrid15.interpolateFrom10(appliedAutoOffsets).toList(),
+                active = songActive,
+            ),
+            learned = LearnedTasteLayer(
+                enabled = learnedEnabled,
+                offsetsDb = learned.offsetsDb.toList(),
+                active = learned.active,
+                confidence = model?.confidence ?: 0f,
+                adjustmentCount = model?.adjustmentCount ?: 0,
+            ),
+        )
+        val effective = EqComposer.compose(eqState)
+        _effectiveEq.value = effective
         val applier = tuningApplier ?: return
         if (tuningDisabled) return
+        val glideMs = glideMsOverride ?: AutoEqTuning.SMOOTHING_MS
         try {
-            val userBands = if (userEnabled) userCurve.bands() else emptyList()
-            if (baseline.isEmpty() && !anyCorrection && !learnedActive) {
-                // Preserve the legacy curve exactly when the engine adds nothing.
-                applier(userEnabled, if (userEnabled) userCurve else EqCurve.FLAT, userBalance)
-            } else {
-                val combined = EqBandComposer.composeEngineBands(userBands, baseline, correction)
-                val curve = if (combined.isEmpty()) EqCurve.FLAT else parametricCurve(combined)
-                applier(combined.isNotEmpty() || userEnabled, curve, userBalance)
-            }
+            applier(effective.enabled, effective.curve, eqState.balance.coerceIn(-1f, 1f), glideMs)
         } catch (t: Throwable) {
             // Leave tuning at its last good value instead of throwing on the audio path.
             tuningDisabled = true
@@ -662,8 +985,59 @@ class AudioEngineController(
             engineBypassReason = bypassReason,
             autoEqEnabled = prefs.autoEqEnabled(),
             autoStrengthPercent = prefs.autoStrength(),
+            autoRangeDb = prefs.autoRangeDb(),
+            autoTarget = prefs.autoTarget(),
+            autoEqActivity = buildActivity(),
             learnedTasteEnabled = prefs.learnedTasteEnabled(),
             autoEqBaselineBands = if (prefs.autoEqEnabled() && autoMatch.applied) baselineBands else emptyList(),
+            effectiveEq = _effectiveEq.value,
+        )
+    }
+
+    /** Builds the observable "why is nothing changing?" snapshot. */
+    private fun buildActivity(): AutoEqActivity {
+        val targetChoice = prefs.autoTarget()
+        val style = currentStyle
+        val targetDb = AutoEqTargets.targetDb(targetChoice, style.style, style.confidence)
+        val raw = if (tonalAnalyzer.available) policy.rawOffsets() else FloatArray(BANDS)
+        val finals = policy.currentOffsets()
+        val pending = policy.pendingWindows()
+        val audio = audioFlowing || tonalAnalyzer.available
+        val bitPerfectBypass = pcmState.bitPerfect ||
+            bypassReason?.contains("bit-perfect", ignoreCase = true) == true
+        val errorText = autoEqError
+        val reason = when {
+            !adaptationEnabled() -> AutoEqReason.OFF
+            bypassed -> if (bitPerfectBypass) AutoEqReason.BYPASSED_BIT_PERFECT else AutoEqReason.BYPASSED_PASSTHROUGH
+            errorText != null || tonalDisabled || tickerDisabled || tuningDisabled -> AutoEqReason.ERROR
+            !audio -> AutoEqReason.NO_AUDIO
+            !tonalAnalyzer.available || tonalAnalyzer.windowCount < AutoEqTuning.CONSECUTIVE_WINDOWS -> AutoEqReason.WARMING_UP
+            policy.withinDeadband() -> {
+                if (policy.maxPendingWindows() > 0) AutoEqReason.WARMING_UP else AutoEqReason.WITHIN_DEADBAND
+            }
+            else -> AutoEqReason.ACTIVE
+        }
+        val elapsed = if (lastPolicyChangeMs < 0L) -1L else (clockMs() - lastPolicyChangeMs).coerceAtLeast(0L)
+        return AutoEqActivity(
+            reason = reason,
+            smoothedTonalDb = if (tonalAnalyzer.available) lastTonalVector.toList() else List(BANDS) { 0f },
+            targetDb = targetDb.toList(),
+            rawOffsetsDb = raw.toList(),
+            finalOffsetsDb = finals.toList(),
+            consecutiveWindowsOverThreshold = policy.maxPendingWindows(),
+            pendingWindows = pending.toList(),
+            timeSinceLastChangeMs = elapsed,
+            style = if (style.confidence >= AutoEqTuning.MIN_STYLE_CONFIDENCE) style.style else AutoEqStyle.NEUTRAL,
+            styleConfidence = style.confidence,
+            targetChoice = targetChoice,
+            intensityPercent = prefs.autoStrength(),
+            rangeDb = prefs.autoRangeDb(),
+            compareActive = compareActive,
+            detail = when (reason) {
+                AutoEqReason.BYPASSED_BIT_PERFECT, AutoEqReason.BYPASSED_PASSTHROUGH -> bypassReason
+                AutoEqReason.ERROR -> errorText ?: "engine error"
+                else -> null
+            },
         )
     }
 

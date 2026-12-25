@@ -8,6 +8,7 @@ import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.playback.dsp.CrossfeedPreset
 import com.music.bitchord.playback.dsp.WarmthModel
 import com.music.bitchord.playback.engine.AutoEqProfileSummary
+import com.music.bitchord.playback.engine.AutoEqTarget
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,7 @@ class SoundViewModel(
 
     private val _pending = MutableStateFlow<Map<SliderKey, Float>>(emptyMap())
     private val _pendingAutoStrength = MutableStateFlow<Float?>(null)
+    private val _pendingAutoRange = MutableStateFlow<Float?>(null)
     private val _pendingBands = MutableStateFlow<List<Float>?>(null)
     private val _profiles = MutableStateFlow<List<AutoEqProfileSummary>>(emptyList())
     private val _permissionGranted = MutableStateFlow(backend.hasBluetoothPermission())
@@ -64,6 +66,7 @@ class SoundViewModel(
 
     private val sliderJobs = mutableMapOf<SliderKey, Job>()
     private var autoStrengthJob: Job? = null
+    private var autoRangeJob: Job? = null
     private var bandsJob: Job? = null
     private var undoSeq = 0L
 
@@ -82,8 +85,11 @@ class SoundViewModel(
         merged
     }.stateIn(viewModelScope, SharingStarted.Eagerly, backend.controls.value)
 
-    private val effectiveEngine = combine(backend.engineState, _pendingAutoStrength) { engine, auto ->
-        if (auto != null) engine.copy(autoStrengthPercent = auto) else engine
+    private val effectiveEngine = combine(backend.engineState, _pendingAutoStrength, _pendingAutoRange) { engine, auto, range ->
+        var out = engine
+        if (auto != null) out = out.copy(autoStrengthPercent = auto)
+        if (range != null) out = out.copy(autoRangeDb = range)
+        out
     }.stateIn(viewModelScope, SharingStarted.Eagerly, backend.engineState.value)
 
     private data class RuntimePart(
@@ -179,6 +185,9 @@ class SoundViewModel(
 
             is SoundIntent.SetAutoEqEnabled -> backend.setAutoEqEnabled(intent.enabled)
             is SoundIntent.SetAutoStrength -> setAutoStrengthDebounced(intent.percent)
+            is SoundIntent.SetAutoRangeDb -> setAutoRangeDebounced(intent.db)
+            is SoundIntent.SetAutoTarget -> backend.setAutoTarget(intent.target)
+            is SoundIntent.SetAutoEqCompare -> backend.setAutoEqCompare(intent.active)
             is SoundIntent.SetLearnedTasteEnabled -> backend.setLearnedTasteEnabled(intent.enabled)
             SoundIntent.ResetLearnedTaste -> {
                 backend.engineState.value.activeDevice?.deviceKey?.let(backend::resetDeviceProfile)
@@ -274,11 +283,28 @@ class SoundViewModel(
         sliderJobs.clear()
         autoStrengthJob?.cancel()
         autoStrengthJob = null
+        autoRangeJob?.cancel()
+        autoRangeJob = null
         _pending.value = emptyMap()
         _pendingAutoStrength.value = null
+        _pendingAutoRange.value = null
     }
 
     // ---- Debounced sliders -------------------------------------------------
+
+    private fun setAutoRangeDebounced(db: Float) {
+        val value = db.coerceIn(com.music.bitchord.playback.engine.AutoEqTuning.MIN_RANGE_DB, com.music.bitchord.playback.engine.AutoEqTuning.MAX_RANGE_DB)
+        _pendingAutoRange.value = value
+        autoRangeJob?.cancel()
+        autoRangeJob = viewModelScope.launch {
+            delay(debounceMs)
+            backend.setAutoRangeDb(value)
+            withTimeoutOrNull(SETTLE_WAIT_MS) {
+                backend.engineState.first { abs(it.autoRangeDb - value) < 0.05f }
+            }
+            _pendingAutoRange.value = null
+        }
+    }
 
     private fun setAutoStrengthDebounced(percent: Float) {
         val value = percent.coerceIn(0f, 100f)

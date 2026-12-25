@@ -1,6 +1,9 @@
 package com.music.bitchord.playback.engine
 
 import com.music.bitchord.crash.CrashReporter
+import com.music.bitchord.playback.EffectiveEq
+import com.music.bitchord.playback.EqComposer
+import com.music.bitchord.playback.EqState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,23 +22,35 @@ object AudioEngineBus {
     private val _state = MutableStateFlow(AudioEngineState())
     val state: StateFlow<AudioEngineState> = _state.asStateFlow()
 
+    /** Composed four-layer equaliser curve for the EQ screen. */
+    private val _effectiveEq = MutableStateFlow(EqComposer.compose(EqState()))
+    val effectiveEq: StateFlow<EffectiveEq> = _effectiveEq.asStateFlow()
+
     private var controller: AudioEngineController? = null
     private var collectJob: Job? = null
+    private var eqCollectJob: Job? = null
 
     fun attach(controller: AudioEngineController, scope: CoroutineScope) {
         if (this.controller === controller) return
         collectJob?.cancel()
+        eqCollectJob?.cancel()
         this.controller = controller
         _state.value = controller.state.value
+        _effectiveEq.value = controller.effectiveEq.value
         collectJob = scope.launch {
             controller.state.collect { _state.value = it }
+        }
+        eqCollectJob = scope.launch {
+            controller.effectiveEq.collect { _effectiveEq.value = it }
         }
     }
 
     fun detach(controller: AudioEngineController) {
         if (this.controller !== controller) return
         collectJob?.cancel()
+        eqCollectJob?.cancel()
         collectJob = null
+        eqCollectJob = null
         this.controller = null
     }
 
@@ -63,6 +78,22 @@ object AudioEngineBus {
 
     fun setLearnedTasteEnabled(enabled: Boolean) {
         withController { it.setLearnedTasteEnabled(enabled) }
+    }
+
+    fun setSongAdaptationEnabled(enabled: Boolean) {
+        withController { it.setSongAdaptationEnabled(enabled) }
+    }
+
+    fun setAutoRangeDb(db: Float) {
+        withController { it.setAutoRangeDb(db) }
+    }
+
+    fun setAutoTarget(target: AutoEqTarget) {
+        withController { it.setAutoTarget(target) }
+    }
+
+    fun setAutoEqCompare(active: Boolean) {
+        withController { it.setAutoEqCompare(active) }
     }
 
     fun resetDeviceProfile(deviceKey: String) {

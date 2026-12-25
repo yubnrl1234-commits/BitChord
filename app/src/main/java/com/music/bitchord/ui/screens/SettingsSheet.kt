@@ -217,6 +217,8 @@ fun SettingsScreen(
     onAccountScrobbling: () -> Unit,
     onEqualizer: () -> Unit,
     onSound: () -> Unit = {},
+    /** Hidden Audio diagnostics page: seven taps on the version row at the bottom. */
+    onOpenAudioDiagnostics: () -> Unit = {},
     onOpenReplay: () -> Unit,
     /** Opens [DriveBackupScreen], under Backup and Restore. */
     onDriveBackup: () -> Unit,
@@ -480,6 +482,7 @@ fun SettingsScreen(
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
         }.getOrNull() ?: "1.0"
     }
+    var versionTaps by remember { mutableStateOf(0) }
 
     // Made fresh on every pass rather than remembered: it tallies the rows
     // that answered to the query, and that tally has to start from zero each
@@ -2522,6 +2525,13 @@ fun SettingsScreen(
             textAlign = TextAlign.Center,
             modifier = Modifier
                 .fillMaxWidth()
+                .clickable {
+                    versionTaps += 1
+                    if (versionTaps >= 7) {
+                        versionTaps = 0
+                        onOpenAudioDiagnostics()
+                    }
+                }
                 .padding(top = 24.dp, bottom = 8.dp),
         )
         }

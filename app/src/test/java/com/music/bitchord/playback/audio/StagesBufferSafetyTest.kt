@@ -200,7 +200,8 @@ class StagesBufferSafetyTest {
             throw AssertionError("available must not throw", t)
         }
         val renderer = ImpulseConvolverRenderer(48_000)
-        assertFalse(renderer.isValid)
+        if (!available) assertFalse(renderer.isValid)
+        else assertTrue("available host library must create a renderer", renderer.isValid)
         assertEquals(0, renderer.loadWavIr(ByteArray(16), 48_000))
         renderer.process(FloatArray(32), 0, 16, 1f)
         renderer.flush()

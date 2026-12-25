@@ -17,6 +17,7 @@ import com.music.bitchord.playback.dsp.WarmthModel
 import com.music.bitchord.playback.engine.AudioEngineBus
 import com.music.bitchord.playback.engine.AudioEngineState
 import com.music.bitchord.playback.engine.AutoEqProfileSummary
+import com.music.bitchord.playback.engine.AutoEqTarget
 import com.music.bitchord.playback.dsp.DspStatusBus
 import java.io.File
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -47,6 +48,9 @@ interface SoundBackend {
     // Engine intents
     fun setAutoEqEnabled(enabled: Boolean)
     fun setAutoStrength(percent: Float)
+    fun setAutoRangeDb(db: Float) {}
+    fun setAutoTarget(target: AutoEqTarget) {}
+    fun setAutoEqCompare(active: Boolean) {}
     fun pickAutoEqProfile(profileId: String?)
     fun setLearnedTasteEnabled(enabled: Boolean)
     fun resetDeviceProfile(deviceKey: String)
@@ -189,6 +193,9 @@ class AndroidSoundBackend(context: Context) : SoundBackend {
 
     override fun setAutoEqEnabled(enabled: Boolean) = AudioEngineBus.setAutoEqEnabled(enabled)
     override fun setAutoStrength(percent: Float) = AudioEngineBus.setAutoStrength(percent)
+    override fun setAutoRangeDb(db: Float) = AudioEngineBus.setAutoRangeDb(db)
+    override fun setAutoTarget(target: AutoEqTarget) = AudioEngineBus.setAutoTarget(target)
+    override fun setAutoEqCompare(active: Boolean) = AudioEngineBus.setAutoEqCompare(active)
     override fun pickAutoEqProfile(profileId: String?) = AudioEngineBus.pickAutoEqProfile(profileId)
     override fun setLearnedTasteEnabled(enabled: Boolean) = AudioEngineBus.setLearnedTasteEnabled(enabled)
     override fun resetDeviceProfile(deviceKey: String) = AudioEngineBus.resetDeviceProfile(deviceKey)

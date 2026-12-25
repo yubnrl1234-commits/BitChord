@@ -46,19 +46,19 @@ class AutoEqTest {
     }
 
     @Test
-    fun `profile over ten filters keeps the ten with largest audible effect and reports drops`() {
+    fun `profile over fifteen filters keeps the fifteen with largest audible effect and reports drops`() {
         val lines = StringBuilder("Preamp: -4 dB\n")
-        for (i in 1..12) {
+        for (i in 1..17) {
             // Later tiny narrow filters have much smaller audible effect than broad ones.
-            val gain = if (i > 10) 0.15f else 4f
-            val q = if (i > 10) 8f else 1.0f
+            val gain = if (i > 15) 0.15f else 4f
+            val q = if (i > 15) 8f else 1.0f
             lines.append("Filter $i: ON PK Fc ${100 * i} Hz Gain $gain dB Q $q\n")
         }
         val result = AutoEqParser.parse(lines.toString())
-        assertEquals(10, result.filters.size)
+        assertEquals(15, result.filters.size)
         assertEquals(2, result.droppedFilters.size)
         assertTrue(result.droppedFilters.all { it.effectScore > 0f })
-        assertTrue(result.droppedFilters.all { it.filterNumber in 11..12 })
+        assertTrue(result.droppedFilters.all { it.filterNumber in 16..17 })
         assertTrue(result.droppedFilters.all { it.reason.isNotBlank() })
     }
 
@@ -100,6 +100,7 @@ class AutoEqTest {
         val profile = AutoEqParser.parseProfile("id", "Name", "src", sample)
         assertNotNull(profile)
         assertEquals(3, profile.bands.size)
-        assertEquals(10, com.music.bitchord.playback.ParametricEq.MAX_BANDS)
+        assertEquals(15, com.music.bitchord.playback.ParametricEq.MAX_EQ_BANDS)
+        assertEquals(15, com.music.bitchord.playback.ParametricEq.MAX_BANDS)
     }
 }

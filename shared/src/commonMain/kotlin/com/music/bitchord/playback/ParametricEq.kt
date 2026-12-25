@@ -37,8 +37,11 @@ data class EqBand(
  */
 object ParametricEq {
 
-    /** Hard ceiling on user bands. */
-    const val MAX_BANDS = 10
+    /** Hard ceiling on user bands: one constant shared by every EQ path. */
+    const val MAX_EQ_BANDS = 15
+
+    /** Legacy name kept for existing callers; same value as [MAX_EQ_BANDS]. */
+    const val MAX_BANDS = MAX_EQ_BANDS
 
     /** Fixed octave-band centres used by the analysis tap, AutoEQ policy and learner. */
     val OCTAVE_CENTERS_HZ: FloatArray = floatArrayOf(
@@ -58,7 +61,7 @@ object ParametricEq {
         q = if (band.q.isFinite()) band.q.coerceIn(MIN_Q, MAX_Q) else 0.707f,
     )
 
-    /** Sanitises and caps a list at [MAX_BANDS], preserving the first ten bands. */
+    /** Sanitises and caps a list at [MAX_EQ_BANDS], preserving the first 15 bands. */
     fun sanitizeAll(bands: List<EqBand>): List<EqBand> {
         if (bands.isEmpty()) return emptyList()
         val count = minOf(bands.size, MAX_BANDS)

@@ -23,8 +23,12 @@ behavior, see [dsp-ui-wiring-guide.md](dsp-ui-wiring-guide.md).
   `DspStatusBus.status: StateFlow<DspStatus>`. See the DSP guide.
 - `AudioEngineController` persists its own settings in the private
   `audio_engine` `SharedPreferences` file (`auto_eq_enabled`, `auto_strength`,
+  `auto_range_db`, `auto_target`, `song_adaptation_enabled`,
   `learned_taste_enabled`, `manual_profile_<deviceKey>`). Treat these as
-  controller-owned; change them only through the intents.
+  controller-owned; change them only through the intents. A missing
+  `auto_eq_enabled` reads as `false` (Auto-EQ off until switched on); missing
+  `auto_strength` reads as `60f`; missing `learned_taste_enabled` reads as
+  `true`; missing `song_adaptation_enabled` follows `auto_eq_enabled`.
 
 ## 1. `AudioEngineState` fields
 
@@ -39,9 +43,14 @@ Top-level fields of `AudioEngineState`:
 | `pcm` | `PcmOutputState` | `opened = false`, encoding `"not opened"`, other flags false, reasons `null` | What the output actually opened and whether DSP/EQ/analysis are bypassed. |
 | `spatial` | `SpatialState` | all flags false, gain 0 | Read-only platform spatial availability and legacy widener/crossfeed state. No control is driven from these fields. |
 | `engineBypassReason` | `String?` | `null` | `null` when active; `"bypassed: bit-perfect"` or `"bypassed: compressed passthrough"` when bypassed. The controller can fall back to `"bypassed"` if a probe reports bypass with no reason. |
-| `autoEqEnabled` | `Boolean` | `true` | Persisted AutoEQ toggle. Bind the switch to this field and send `setAutoEqEnabled`. |
-| `autoStrengthPercent` | `Float` | `50f` | AutoEQ correction strength, 0..100 (percent). Bind the slider to this field and send `setAutoStrength`. |
+| `autoEqEnabled` | `Boolean` | `true` in the state default; persisted value defaults to `false` | Persisted AutoEQ toggle. A fresh install has Auto-EQ off until the listener turns it on. Bind the switch to this field and send `setAutoEqEnabled`. |
+| `autoStrengthPercent` | `Float` | `60f` | AutoEQ live intensity, 0..100 (percent). Bind the slider to this field and send `setAutoStrength`. |
+| `autoRangeDb` | `Float` | `3f` | Live AutoEQ range cap in dB, 1..6. Bind the slider to this field and send `setAutoRangeDb`. |
+| `autoTarget` | `AutoEqTarget` | `AutoEqTarget.NEUTRAL` | Target curve for the live song layer (`NEUTRAL`, `WARM`, `BRIGHT`, `BASSY`, `BY_STYLE`). Send `setAutoTarget`. |
+| `autoEqActivity` | `AutoEqActivity` | `AutoEqActivity()` | Observable "why is nothing changing?" state for the live layer: `reason`, `smoothedTonalDb`, `targetDb`, `rawOffsetsDb`, `finalOffsetsDb`, `pendingWindows`, `consecutiveWindowsOverThreshold`, `timeSinceLastChangeMs`, `style`, `styleConfidence`, `targetChoice`, `intensityPercent`, `rangeDb`, `compareActive` and `statusText`. Read-only. |
 | `learnedTasteEnabled` | `Boolean` | `true` | Persisted Learned taste toggle. Bind the switch to this field and send `setLearnedTasteEnabled`. |
+| `autoEqBaselineBands` | `List<EqBand>` | `emptyList()` | Read-only AutoEQ baseline bands for the active device; empty when Auto-EQ is off or no profile is applied. |
+| `effectiveEq` | `EffectiveEq` | `EffectiveEq()` | The composed four-layer curve (headphone correction, user, song adaptation, learned taste) and its pre-amp. Read-only; the same value is on `AudioEngineBus.effectiveEq`. |
 
 Derived property:
 
@@ -134,7 +143,11 @@ through the service bridge; each updates `state` when it finishes.
 | Intent | Parameter | Effect | UI notes |
 |---|---|---|---|
 | `setAutoEqEnabled(enabled)` | `Boolean` | Persists the AutoEQ toggle. Turning it off resets the automatic correction, cancels a glide and decays learned-taste confidence. Turning it on re-runs matching for the active device. | Bind the AutoEQ switch. The result is visible in `autoEqEnabled` and `autoEqMatch`. |
-| `setAutoStrength(percent)` | `Float` | Clamps to 0..100, persists it and updates the AutoEQ policy. | Bind the Strength slider. Values above/below the range are clamped, not rejected. |
+| `setAutoStrength(percent)` | `Float` | Clamps to 0..100, persists it and updates the AutoEQ policy. | Bind the Intensity slider. Values above/below the range are clamped, not rejected. |
+| `setAutoRangeDb(db)` | `Float` | Clamps to 1..6 dB, persists it and updates the policy ceiling. Default is 3 dB. | Bind the Range slider. |
+| `setAutoTarget(target)` | `AutoEqTarget` | Persists the target choice and updates the policy. | Target chips: Neutral, Warm, Bright, Bassy, By style. |
+| `setAutoEqCompare(active)` | `Boolean` | While `true`, the headphone, song and learned layers are turned off (glide 150 ms) so the listener hears the user EQ only. Releasing returns smoothly. | Hold-to-compare button. Also reset to `false` when the screen leaves composition. |
+| `setSongAdaptationEnabled(enabled)` | `Boolean` | Toggles only the live song-adaptation layer. When `false` the live offsets are reset. | Optional split control for the live layer; the Sound screen's "Adapt to each song" switch currently sends `setAutoEqEnabled` instead. |
 | `pickAutoEqProfile(profileId)` | `String?` | Saves a manual profile for the active `deviceKey` and applies it. Pass `null` to clear the manual pick and return to automatic matching. Does nothing when there is no active device, and ignores an unknown id. | Use ids from `listDeviceProfiles()`. Manual picks are remembered per device and always apply; confidence reads `1f`. |
 | `setLearnedTasteEnabled(enabled)` | `Boolean` | Persists the learner toggle and recomputes tuning. Learned offsets apply only when this is true. | Bind the Learned taste switch. `learnedTaste.active` shows whether offsets are currently applied. |
 | `resetDeviceProfile(deviceKey)` | `String` | Clears that device's learner model, its in-memory registry entry and its persisted taste file. Recomputes tuning for the active device. | Pass `activeDevice.deviceKey`. There is no confirmation inside the controller; show a confirm dialog in the UI. |
@@ -157,9 +170,16 @@ The service calls these. The UI must not call them to implement controls.
 | `refreshRuntime()` | Re-reads PCM, bit-perfect and spatial probes. The controller also calls it on its 2 s tick and on runtime notifications. |
 
 `AudioEngineController.BANDS` is 10, `MAX_CORRECTION_DB` is 3 dB and the
-analysis tick is 2 s. `AutoEqProfileSummary` fields are `id`, `name`, `source`
-and `bandCount`. `TrackContextProvider.NONE` is the current track-context
-provider; no genre classifier is active.
+analysis tick is 2 s. `AutoEqTuning` holds the live-layer constants:
+`DEFAULT_INTENSITY_PERCENT = 60f`, `DEFAULT_RANGE_DB = 3f`,
+`MIN_RANGE_DB = 1f`, `MAX_RANGE_DB = 6f`, `DEADBAND_DB = 0.5f`,
+`CONSECUTIVE_WINDOWS = 2`, `EMA_SECONDS = 10f`, `WINDOW_SECONDS = 2f`,
+`SMOOTHING_MS = 300`, `COMPARE_SMOOTHING_MS = 150` and
+`MIN_STYLE_CONFIDENCE = 0.35f`. `AutoEqActivity.bands` and the target curves
+use the 10 octave centres; the composed effective EQ uses the 15-band grid.
+`AutoEqProfileSummary` fields are `id`, `name`, `source` and `bandCount`.
+`TrackContextProvider.NONE` is the current track-context provider; no genre
+classifier is active.
 
 ## 3. Strings the UI will need
 

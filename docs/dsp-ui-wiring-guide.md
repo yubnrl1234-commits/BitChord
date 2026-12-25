@@ -128,10 +128,17 @@ The preference key is the `SharedPreferences` key used by `AppSettings`.
 | `convolverIrPath` | `dsp_convolver_ir_path` | String | file path (blank = none) | `""` | — | `setConvolverIrPath(String)` |
 | `convolverMix` | `dsp_convolver_mix` | Float | 0..100 | 100 | % wet | `setConvolverMix(Float)` |
 
+`ConvolverSettings.allowLongIr` (default `false` in the data class) is set to
+`true` by `AppSettings.dspSettings()`. It is not a separate preference key.
+
 - Loads a **user-supplied** WAV impulse response (RIFF/WAVE; PCM 8/16/24/32-bit
-  or IEEE float 32/64-bit, mono or stereo, WAVE_FORMAT_EXTENSIBLE). The native
-  backend decodes, resamples to the playback sample rate, peak-normalizes with
-  one shared stereo gain, and caps the IR at 2 seconds.
+  or IEEE float 32/64-bit, mono or stereo,   WAVE_FORMAT_EXTENSIBLE), at most 2 seconds long. The native backend decodes,
+  resamples to the playback sample rate, energy-normalizes with one shared
+  stereo gain and applies a peak cap. The hard limit is 2 seconds; the active
+  cap is 1 second unless `ConvolverSettings.allowLongIr` is `true`.
+  `AppSettings.dspSettings()` sets `allowLongIr = true`, so an IR imported by
+  the Sound screen (up to 2 s) is used in full. The adaptive guard can later
+  cap the active IR to 1 second (see `qualityReductions`).
 - Native uniform partitioned-FFT convolver (`bitchord_convolver`), 256-frame
   partitions, allocation-free and lock-free `process()`. While active it
   reports `latencyFrames = 256`; output lags input by 256 frames. Inactive
@@ -171,7 +178,8 @@ settings, route, volume or bypass-mode change.
 | `stages[i].active` | True when this stage is currently changing samples (or is a read-only tap that is enabled, e.g. `analysis`). |
 | `stages[i].bypassed` | Logical inverse of `active`; true when inactive or bypassed. |
 | `stages[i].latencyFrames` | Stage latency in frames at the current sample rate (0 for bypassed/zero-latency stages; 48 for active stereo analog warmth; 256 for an active stereo convolver with an IR loaded). |
-| `stages[i].bypassReason` | Null when active. Otherwise `"bit-perfect"`, `"passthrough"` or `"unsupported format"` (stereo-only stage requested on mono/multichannel/Dolby Atmos). |
+| `stages[i].bypassReason` | Null when active. Otherwise `"bit-perfect"`, `"passthrough"`, `"unsupported format"` (stereo-only stage requested on mono/multichannel/Dolby Atmos) or `"unavailable"` (the stage failed and was disabled for good). |
+| `qualityReductions` | Labels of active adaptive quality reductions: `"warmth: 2x oversampling"`, `"convolver: IR capped to 1 s"`. Empty when none. |
 | `totalLatencyFrames` | Sum of stage latencies in frames. |
 | `bypassReason` | Chain-wide bypass reason: `"bit-perfect"` when any bit-perfect mode is selected, `"passthrough"` when the output path is compressed passthrough (`dspAvailable == false`), otherwise null. |
 | `loudnessBassGainDb` | Current computed loudness-compensation low-shelf gain in dB (0 when inactive). |
@@ -188,8 +196,11 @@ Notes:
   `crossfeed`, `transient_designer`, `sub_harmonic`, `analog_warmth`,
   `convolver`) report bypassed with `"unsupported format"`; loudness
   compensation and EQ are not stereo-only and may still run.
-- 16-bit PCM output uses TPDF dither whenever any DSP stage is active,
-  including a 16-bit source; with no DSP active the encode path stays bit-exact.
+- 16-bit PCM output uses TPDF dither whenever a signal-altering DSP stage is
+  active (including a 16-bit source), and whenever a source with more than
+  16 bits of precision is reduced to 16-bit. The read-only `analysis` tap is
+  not signal-altering and never triggers dither. With a 16-bit source and no
+  active signal-altering stage, the 16-bit encode path stays bit-exact.
 
 ## String keys the UI will need
 

@@ -541,6 +541,8 @@ object AppSettings {
             enabled = convolverEnabled.value,
             irPath = convolverIrPath.value,
             mixPercent = convolverMix.value,
+            // Room IRs from the picker can be up to 2 s; the engine default cap is 1 s.
+            allowLongIr = true,
         ),
         widenerEnabled = widenerEnabled,
         bypassAll = bypassAll,

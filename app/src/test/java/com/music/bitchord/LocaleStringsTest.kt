@@ -121,4 +121,34 @@ class AllLocaleCataloguesTest {
             incomplete.isEmpty(),
         )
     }
+
+    @Test
+    fun noTranslatedCatalogueHasKeysMissingFromBase() {
+        val resDir = LocaleStringsTest.resDir
+        // Every key defined in the default catalogue, translatable or not: a
+        // `translatable="false"` default may still be translated on purpose
+        // (language names are written in their own language).
+        val baseDoc = LocaleStringsTest.parse(File(resDir, "values/strings.xml"))
+        val baseKeys = mutableSetOf<String>()
+        for (tagName in listOf("string", "plurals", "string-array")) {
+            val nodes = baseDoc.getElementsByTagName(tagName)
+            for (i in 0 until nodes.length) {
+                val name = (nodes.item(i) as org.w3c.dom.Element).getAttribute("name")
+                if (name.isNotEmpty()) baseKeys.add(name)
+            }
+        }
+        val catalogues = resDir.listFiles { file ->
+            file.isDirectory && file.name.startsWith("values-") && File(file, "strings.xml").isFile
+        }.orEmpty().sortedBy { it.name }
+
+        val extra = catalogues.mapNotNull { dir ->
+            val localeKeys = LocaleStringsTest.translatableKeys(LocaleStringsTest.parse(File(dir, "strings.xml")))
+            val extras = localeKeys - baseKeys
+            if (extras.isEmpty()) null else "${dir.name}: ${extras.sorted()}"
+        }
+        assertTrue(
+            "translated catalogues have keys that are not in values/strings.xml:\n${extra.joinToString("\n")}",
+            extra.isEmpty(),
+        )
+    }
 }

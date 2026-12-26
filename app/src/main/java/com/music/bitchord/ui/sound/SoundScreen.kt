@@ -119,7 +119,6 @@ import com.music.bitchord.ui.screens.SliderRow
 import com.music.bitchord.ui.screens.TonePad
 import com.music.bitchord.ui.screens.ToneReadout
 import com.music.bitchord.ui.screens.localizedLabel
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -621,7 +620,10 @@ private fun AutoTuningSection(
         SliderRow(
             icon = SfIcons.Tune,
             title = stringResource(R.string.sound_auto_range),
-            value = "${(kotlin.math.round(engine.autoRangeDb * 10f) / 10f)} dB",
+            value = stringResource(
+                R.string.sound_auto_range_value,
+                kotlin.math.round(engine.autoRangeDb * 10f) / 10f,
+            ),
             sliderValue = engine.autoRangeDb,
             onSliderValue = { onIntent(SoundIntent.SetAutoRangeDb(it)) },
             valueRange = AutoEqTuning.MIN_RANGE_DB..AutoEqTuning.MAX_RANGE_DB,
@@ -658,7 +660,7 @@ private fun AutoTuningSection(
                         .clickable { onIntent(SoundIntent.SetAutoTarget(target)) },
                 ) {
                     Text(
-                        text = target.label,
+                        text = autoEqTargetLabel(target),
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                     )
@@ -890,10 +892,14 @@ private fun AutoEqStatusBlock(activity: AutoEqActivity, engine: AudioEngineState
         if (activity.reason == AutoEqReason.ACTIVE) {
             val pending = activity.consecutiveWindowsOverThreshold
             val since = activity.timeSinceLastChangeMs
-            val tail = if (since >= 0L) " | ${since / 1000}s since last change" else ""
+            val offsets = activity.finalOffsetsDb.joinToString(", ") { it.toString().take(5) }
+            val status = if (since >= 0L) {
+                stringResource(R.string.sound_auto_offsets_since, offsets, pending, since / 1000)
+            } else {
+                stringResource(R.string.sound_auto_offsets_status, offsets, pending)
+            }
             Text(
-                text = "Offsets ${activity.finalOffsetsDb.joinToString(", ") { it.toString().take(5) }} dB" +
-                    " | pending windows: $pending$tail",
+                text = status,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1108,7 +1114,7 @@ private fun RoomControls(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
-            val duration = String.format(Locale.getDefault(), "%.2f s", info.durationSeconds)
+            val duration = stringResource(R.string.sound_value_seconds, info.durationSeconds)
             val latency = state.dsp.stage("convolver")?.latencyFrames ?: 0
             Text(
                 text = stringResource(R.string.sound_room_file_details, duration, latency),
@@ -1526,13 +1532,31 @@ private fun deviceCategoryLabel(category: DeviceCategory): String = stringResour
     },
 )
 
-private fun percent(value: Float): String = "${value.roundToInt()}%"
+@Composable
+private fun autoEqTargetLabel(target: AutoEqTarget): String = stringResource(
+    when (target) {
+        AutoEqTarget.NEUTRAL -> R.string.sound_auto_target_neutral
+        AutoEqTarget.WARM -> R.string.sound_auto_target_warm
+        AutoEqTarget.BRIGHT -> R.string.sound_auto_target_bright
+        AutoEqTarget.BASSY -> R.string.sound_auto_target_bassy
+        AutoEqTarget.BY_STYLE -> R.string.sound_auto_target_by_style
+    },
+)
 
+@Composable
+private fun percent(value: Float): String =
+    stringResource(R.string.sound_value_percent, value.roundToInt())
+
+@Composable
 private fun signedPercent(value: Float): String =
-    if (value > 0.5f) "+${value.roundToInt()}%" else "${value.roundToInt()}%"
+    if (value > 0.5f) {
+        stringResource(R.string.sound_value_percent_plus, value.roundToInt())
+    } else {
+        stringResource(R.string.sound_value_percent, value.roundToInt())
+    }
 
-private fun formatDb(value: Float): String =
-    String.format(Locale.getDefault(), "%.1f dB", value)
+@Composable
+private fun formatDb(value: Float): String = stringResource(R.string.sound_value_db, value)
 
 // ---- Previews --------------------------------------------------------------
 

@@ -1366,6 +1366,18 @@
     <string name="sound_auto_style" translatable="false">Style: %1$s (%2$d%%)</string>
     <string name="sound_auto_style_low" translatable="false">Neutral (low confidence)</string>
     <string name="sound_auto_style_fallback" translatable="false">Style confidence is low, so the Neutral target is used.</string>
+    <string name="sound_auto_offsets_status" translatable="false">Offsets %1$s dB | pending windows: %2$d</string>
+    <string name="sound_auto_offsets_since" translatable="false">Offsets %1$s dB | pending windows: %2$d | %3$ds since last change</string>
+    <string name="sound_auto_range_value" translatable="false">%1$.1f dB</string>
+    <string name="sound_auto_target_neutral" translatable="false">Neutral</string>
+    <string name="sound_auto_target_warm" translatable="false">Warm</string>
+    <string name="sound_auto_target_bright" translatable="false">Bright</string>
+    <string name="sound_auto_target_bassy" translatable="false">Bassy</string>
+    <string name="sound_auto_target_by_style" translatable="false">By style</string>
+    <string name="sound_value_percent" translatable="false">%1$d%%</string>
+    <string name="sound_value_percent_plus" translatable="false">+%1$d%%</string>
+    <string name="sound_value_db" translatable="false">%1$.1f dB</string>
+    <string name="sound_value_seconds" translatable="false">%1$.2f s</string>
     <string name="sound_autoeq_curve" translatable="false">EQ graph: baseline and live correction</string>
     <string name="sound_autoeq_curve_footer" translatable="false">Primary line: headphone baseline. Second line: live song correction. Your equalizer is added on top.</string>
     <string name="sound_autoeq_curve_description" translatable="false">AutoEQ correction curve</string>

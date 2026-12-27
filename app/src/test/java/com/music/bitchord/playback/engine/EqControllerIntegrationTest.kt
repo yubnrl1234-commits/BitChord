@@ -96,7 +96,7 @@ class EqControllerIntegrationTest {
             UserEqLayer(
                 presetId = EqualizerPreset.FLAT.name,
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = EqualizerPreset.FLAT.bands,
+                grid15BandsDb = EqualizerPreset.FLAT.bands,
                 enabled = true,
             ),
             0f,
@@ -108,7 +108,7 @@ class EqControllerIntegrationTest {
             UserEqLayer(
                 presetId = EqualizerPreset.BASS_BOOST.name,
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = EqualizerPreset.BASS_BOOST.bands,
+                grid15BandsDb = EqualizerPreset.BASS_BOOST.bands,
                 enabled = true,
             ),
             0f,
@@ -131,7 +131,7 @@ class EqControllerIntegrationTest {
             UserEqLayer(
                 presetId = EqualizerPreset.FLAT.name,
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = EqualizerPreset.FLAT.bands,
+                grid15BandsDb = EqualizerPreset.FLAT.bands,
                 enabled = true,
             ),
             0f,
@@ -153,7 +153,7 @@ class EqControllerIntegrationTest {
         val userLayer = UserEqLayer(
             presetId = EqualizerPreset.CUSTOM.name,
             mode = UserEqMode.MANUAL,
-            bandGainsDb = listOf(3f, 2f, 0f, 0f, 0f, -1f, 0f),
+            grid15BandsDb = listOf(3f, 2f, 0f, 0f, 0f, -1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
             enabled = true,
         )
         h.controller.setUserEqLayer(userLayer, 0f)
@@ -177,7 +177,7 @@ class EqControllerIntegrationTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val levels = FloatArray(10) { -30f }
         levels[0] = -18f
-        val bands = listOf(0f, 0f, 0f, 3f, 0f, 0f, 0f)
+        val bands = listOf(0f, 0f, 0f, 3f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
 
         val withAdaptation = build(backgroundScope, dispatcher)
         withAdaptation.controller.start()
@@ -211,7 +211,7 @@ class EqControllerIntegrationTest {
             UserEqLayer(
                 presetId = EqualizerPreset.LOUDNESS.name,
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = EqualizerPreset.LOUDNESS.bands,
+                grid15BandsDb = EqualizerPreset.LOUDNESS.bands,
                 enabled = true,
             ),
             0f,
@@ -227,9 +227,9 @@ class EqControllerIntegrationTest {
         assertFalse(noHeadphone.headphoneEnabled)
         assertEquals(all.userDb, noHeadphone.userDb)
         assertEquals(all.state.user, noHeadphone.state.user)
-        // With the new layers off the legacy user curve and its historic
-        // make-up stay exactly as an existing user heard them.
-        assertTrue(noHeadphone.legacyOnly)
+        // Turning the other layers off leaves the user's 15-band curve and
+        // its auto pre-amp untouched.
+        assertTrue(noHeadphone.userEnabled)
         assertEquals(noHeadphone, h.controller.state.value.effectiveEq)
 
         h.controller.setLearnedTasteEnabled(false)
@@ -237,6 +237,6 @@ class EqControllerIntegrationTest {
         assertFalse(noTaste.learnedEnabled)
         assertFalse(h.controller.state.value.learnedTaste.active)
         assertEquals(noHeadphone.userDb, noTaste.userDb)
-        assertTrue(noTaste.legacyOnly)
+        assertTrue(noTaste.userEnabled)
     }
 }

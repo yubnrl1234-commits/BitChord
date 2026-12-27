@@ -20,6 +20,12 @@ object AutoEqTuning {
     const val MIN_RANGE_DB = 1f
     const val MAX_RANGE_DB = 6f
 
+    /** Car default range cap in dB: more conservative than headphones. */
+    const val CAR_DEFAULT_RANGE_DB = 2f
+
+    /** Car default live intensity: conservative, below the headphone default. */
+    const val CAR_DEFAULT_INTENSITY_PERCENT = 50f
+
     /** A band must move by more than this before it counts as over the deadband. */
     const val DEADBAND_DB = 0.5f
 
@@ -103,6 +109,8 @@ data class AutoEqActivity(
     val style: AutoEqStyle = AutoEqStyle.NEUTRAL,
     val styleConfidence: Float = 0f,
     val targetChoice: AutoEqTarget = AutoEqTarget.NEUTRAL,
+    /** Target family for the active output category (headphones, speaker, car). */
+    val category: AutoEqCategory = AutoEqCategory.HEADPHONES,
     val intensityPercent: Float = AutoEqTuning.DEFAULT_INTENSITY_PERCENT,
     val rangeDb: Float = AutoEqTuning.DEFAULT_RANGE_DB,
     val compareActive: Boolean = false,
@@ -158,8 +166,43 @@ object AutoEqText {
     }
 }
 
+/** Device-class target family used by the live Auto-EQ layer. */
+enum class AutoEqCategory {
+    HEADPHONES,
+    SPEAKER,
+    CAR,
+}
+
 /** Conservative hand-set target curves. All values stay gentle (at most 2 dB). */
 object AutoEqTargets {
+
+    /**
+     * Per-category house curves on the ten analysis octave centres
+     * (31.5, 63, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz), in dB.
+     *
+     * HEADPHONES is neutral so the user's target choice is the whole curve.
+     * SPEAKER sits on a built-in phone speaker: less low bass and a small
+     * presence lift where the tiny driver actually works.
+     * CAR compensates for cabin gain with gentler low-bass offsets and a
+     * slight presence lift, deliberately conservative because every cabin is
+     * different. Keep every value small; the policy range cap limits the total.
+     */
+    val CATEGORY_CURVES: Map<AutoEqCategory, FloatArray> = mapOf(
+        AutoEqCategory.HEADPHONES to floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+        AutoEqCategory.SPEAKER to floatArrayOf(-0.3f, -0.6f, -0.5f, -0.2f, 0f, 0.1f, 0.3f, 0.4f, 0.3f, 0.1f),
+        AutoEqCategory.CAR to floatArrayOf(-0.4f, -0.8f, -0.7f, -0.3f, 0f, 0f, 0.3f, 0.6f, 0.5f, 0.2f),
+    )
+
+    /** Maps an output device category to its Auto-EQ target family. */
+    fun categoryFor(deviceCategory: DeviceCategory): AutoEqCategory = when (deviceCategory) {
+        DeviceCategory.CAR_BLUETOOTH, DeviceCategory.CAR_PROJECTION -> AutoEqCategory.CAR
+        DeviceCategory.BUILTIN_SPEAKER -> AutoEqCategory.SPEAKER
+        else -> AutoEqCategory.HEADPHONES
+    }
+
+    /** Category house curve (a copy; callers may modify it). */
+    fun categoryCurve(category: AutoEqCategory): FloatArray =
+        (CATEGORY_CURVES[category] ?: FloatArray(AutoEqTuning.BANDS)).copyOf()
 
     private val WARM = floatArrayOf(0.5f, 0.8f, 0.8f, 0.5f, 0.2f, 0f, -0.2f, -0.3f, -0.4f, -0.5f)
     private val BRIGHT = floatArrayOf(-0.4f, -0.4f, -0.2f, 0f, 0.2f, 0.4f, 0.8f, 1.0f, 0.8f, 0.6f)
@@ -174,8 +217,22 @@ object AutoEqTargets {
         AutoEqStyle.VOCAL_SPEECH to floatArrayOf(-0.5f, -0.5f, 0f, 0.5f, 0.8f, 1.2f, 1.2f, 0.8f, 0.3f, 0f),
     )
 
-    /** Target curve for the selected target. Low-confidence styles fall back to Neutral. */
-    fun targetDb(target: AutoEqTarget, style: AutoEqStyle, styleConfidence: Float): FloatArray {
+    /** Target curve for the selected target on headphones (backward-compatible entry point). */
+    fun targetDb(target: AutoEqTarget, style: AutoEqStyle, styleConfidence: Float): FloatArray =
+        targetDb(AutoEqCategory.HEADPHONES, target, style, styleConfidence)
+
+    /**
+     * Target curve for the selected category and target: the category house
+     * curve plus the selected target curve. Low-confidence styles fall back to
+     * Neutral (only the category curve remains). The policy applies intensity
+     * and the dB range cap on top.
+     */
+    fun targetDb(
+        category: AutoEqCategory,
+        target: AutoEqTarget,
+        style: AutoEqStyle,
+        styleConfidence: Float,
+    ): FloatArray {
         val base = when (target) {
             AutoEqTarget.NEUTRAL -> FloatArray(AutoEqTuning.BANDS)
             AutoEqTarget.WARM -> WARM
@@ -189,7 +246,8 @@ object AutoEqTargets {
                 }
             }
         }
-        return base.copyOf()
+        val house = CATEGORY_CURVES[category] ?: FloatArray(AutoEqTuning.BANDS)
+        return FloatArray(AutoEqTuning.BANDS) { i -> base[i] + house[i] }
     }
 
     fun styleCurve(style: AutoEqStyle): FloatArray = (STYLE_CURVES[style] ?: FloatArray(AutoEqTuning.BANDS)).copyOf()

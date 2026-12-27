@@ -298,8 +298,6 @@
     <string name="equalizer_broad_footer">왼쪽으로 밀어서 부드럽게, 오른쪽으로 밀어서 선명하게 조정합니다. 아래로 밀면 중음역대를 누르고, 위로 밀면 강조합니다. \'넓게\' 설정에서는 스펙트럼의 넓은 구간을 한 번에 움직입니다.</string>
     <string name="equalizer_focused_footer">왼쪽으로 밀어서 부드럽게, 오른쪽으로 밀어서 선명하게 조정합니다. 아래로 밀면 중음역대를 누르고, 위로 밀면 강조합니다. \'집중\' 설정에서는 좁은 구간 내에서 동작하므로, 움직일 때 변화가 작습니다.</string>
     <string name="equalizer_preset">프리셋</string>
-    <string name="equalizer_bands">음역대</string>
-    <string name="equalizer_bands_footer">음역대를 조정하면 프리셋은 그대로 남겨 두고 맞춤 설정을 시작합니다.</string>
     <string name="equalizer_reset">모든 음역대 초기화</string>
     <string name="equalizer_balance">균형</string>
     <string name="equalizer_balance_left">좌</string>
@@ -1755,12 +1753,8 @@
     <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
     <string name="equalizer_15_header">15-band graphic EQ</string>
     <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
-    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
     <string name="equalizer_combined">Combined EQ</string>
     <string name="equalizer_combined_curve">Combined response with layer overlays</string>
     <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
     <string name="equalizer_preamp">Auto pre-amp %1$.1f dB</string>
-    <string name="equalizer_view">Equalizer view</string>
-    <string name="equalizer_view_15">15-band</string>
-    <string name="equalizer_view_simple">Simple</string>
 </resources>

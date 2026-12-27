@@ -201,12 +201,24 @@ class AndroidSoundBackend(context: Context) : SoundBackend {
     override fun resetDeviceProfile(deviceKey: String) = AudioEngineBus.resetDeviceProfile(deviceKey)
     override fun listDeviceProfiles(): List<AutoEqProfileSummary> = AudioEngineBus.listDeviceProfiles()
 
-    override fun setSpatialAudio(value: Boolean) = AppSettings.setSpatialAudio(value)
-    override fun setCrossfeedEnabled(value: Boolean) = AppSettings.setCrossfeedEnabled(value)
-    override fun setCrossfeedPreset(value: CrossfeedPreset) = AppSettings.setCrossfeedPreset(value)
+    override fun setSpatialAudio(value: Boolean) {
+        AppSettings.setSpatialAudio(value)
+        AudioEngineBus.onEffectsChanged()
+    }
+    override fun setCrossfeedEnabled(value: Boolean) {
+        AppSettings.setCrossfeedEnabled(value)
+        AudioEngineBus.onEffectsChanged()
+    }
+    override fun setCrossfeedPreset(value: CrossfeedPreset) {
+        AppSettings.setCrossfeedPreset(value)
+        AudioEngineBus.onEffectsChanged()
+    }
     override fun setCrossfeedCutoffHz(value: Float) = AppSettings.setCrossfeedCutoffHz(value)
     override fun setCrossfeedLevelDb(value: Float) = AppSettings.setCrossfeedLevelDb(value)
-    override fun setConvolverEnabled(value: Boolean) = AppSettings.setConvolverEnabled(value)
+    override fun setConvolverEnabled(value: Boolean) {
+        AppSettings.setConvolverEnabled(value)
+        AudioEngineBus.onEffectsChanged()
+    }
     override fun setConvolverIrPath(value: String) = AppSettings.setConvolverIrPath(value)
     override fun setConvolverMix(value: Float) = AppSettings.setConvolverMix(value)
     override fun setWarmthEnabled(value: Boolean) = AppSettings.setWarmthEnabled(value)

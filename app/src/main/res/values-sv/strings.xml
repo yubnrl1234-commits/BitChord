@@ -285,8 +285,6 @@
     <string name="equalizer_broad_footer">Dra åt vänster för ett varmare ljud och åt höger för ett ljusare; ner skopar mitten, upp för framåt. Bred flyttar breda delar av spektrumet samtidigt.</string>
     <string name="equalizer_focused_footer">Dra åt vänster för ett varmare ljud och åt höger för ett ljusare; ner skopar mitten, upp för framåt. Fokuserad arbetar på smalare delar, så den ändrar mindre runt det den flyttar.</string>
     <string name="equalizer_preset">Förinställning</string>
-    <string name="equalizer_bands">Band</string>
-    <string name="equalizer_bands_footer">Att flytta ett band lämnar förinställningen och kurvan blir din egen.</string>
     <string name="equalizer_reset">Återställ alla band</string>
     <string name="equalizer_balance">Balans</string>
     <string name="equalizer_balance_left">V</string>
@@ -1729,12 +1727,8 @@
     <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
     <string name="equalizer_15_header">15-band graphic EQ</string>
     <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
-    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
     <string name="equalizer_combined">Combined EQ</string>
     <string name="equalizer_combined_curve">Combined response with layer overlays</string>
     <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
     <string name="equalizer_preamp">Auto pre-amp %1$.1f dB</string>
-    <string name="equalizer_view">Equalizer view</string>
-    <string name="equalizer_view_15">15-band</string>
-    <string name="equalizer_view_simple">Simple</string>
 </resources>

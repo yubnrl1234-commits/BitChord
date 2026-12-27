@@ -1,8 +1,8 @@
 package com.music.bitchord.desktop
 
+import com.music.bitchord.playback.EqBandType
 import com.music.bitchord.playback.EqCurve
-import com.music.bitchord.playback.EqLayout
-import com.music.bitchord.playback.FilterKind
+import com.music.bitchord.playback.ParametricEq
 import com.music.bitchord.playback.PeakLimiter
 import kotlin.math.PI
 import kotlin.math.abs
@@ -14,11 +14,13 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * The app's own equaliser: ten filter sections and a balance trim over the decoded stream.
+ * The app's own equaliser: up to fifteen free-form bands plus a balance trim over the decoded
+ * stream.
  *
  * A port of Android's `EqualizerProcessor`, and it drives the same [EqCurve] the Android build
- * does — [EqLayout] and the curve maths live in `shared`, so the two targets cannot drift into
- * different sounds from the same settings.
+ * does — the 15-band grid and the band maths live in `shared`, so the two targets cannot drift
+ * into different sounds from the same settings. The old fixed-slot EQ is gone; the graphic view
+ * is simply fifteen peaking bands on [com.music.bitchord.playback.EqGrid15].
  *
  * Floats rather than 16-bit PCM: the desktop engine mixes in float all the way to the sink, so
  * there is no quantisation on the way through and no clamp on the way out. Everything else is the
@@ -26,12 +28,11 @@ import kotlin.math.tan
  * the trapezoidal form stays well behaved at a 60 Hz cutoff where a naive biquad loses precision.
  *
  * Every number here is a target. Dragging the tone puck re-aims them continuously, and stepping
- * coefficients per block is zipper noise, so gains, Qs, the make-up attenuation and the balance all
- * chase their targets across [GLIDE_FRAMES]-frame sub-blocks.
+ * coefficients per block is zipper noise, so gains, frequencies, Qs, the make-up attenuation and
+ * the balance all chase their targets across [GLIDE_FRAMES]-frame sub-blocks.
  *
- * The make-up only takes back half of a boost ([EqCurve.preampDb]), so the odd peak lands past
- * full scale. Android catches those at the end of its DSP chain; nothing after this on the desktop
- * would, so the [PeakLimiter] runs here, on the way out of every block this has shaped.
+ * The curve's pre-amp ([EqCurve.preampDb]) is computed from the total summed response, so every
+ * combination starts at or below unity; the [PeakLimiter] catches any residual peak on the way out.
  */
 internal class DesktopEqualizer {
 
@@ -47,22 +48,24 @@ internal class DesktopEqualizer {
     private var channels = 0
     private var sampleRate = 0
 
-    private val currentGainDb = FloatArray(EqLayout.SLOTS)
-    private val currentQ = FloatArray(EqLayout.SLOTS) { 0.707f }
+    private val currentTypes = IntArray(BANDS)
+    private val currentFreqHz = FloatArray(BANDS) { 1_000f }
+    private val currentGainDb = FloatArray(BANDS)
+    private val currentQ = FloatArray(BANDS) { 0.707f }
     private var currentPreampDb = 0f
     private var currentBalance = 0f
 
-    private val coeffA1 = FloatArray(EqLayout.SLOTS)
-    private val coeffA2 = FloatArray(EqLayout.SLOTS)
-    private val coeffA3 = FloatArray(EqLayout.SLOTS)
-    private val mixInput = FloatArray(EqLayout.SLOTS)
-    private val mixBand = FloatArray(EqLayout.SLOTS)
-    private val mixLow = FloatArray(EqLayout.SLOTS)
+    private val coeffA1 = FloatArray(BANDS)
+    private val coeffA2 = FloatArray(BANDS)
+    private val coeffA3 = FloatArray(BANDS)
+    private val mixInput = FloatArray(BANDS)
+    private val mixBand = FloatArray(BANDS)
+    private val mixLow = FloatArray(BANDS)
 
-    private val activeSlots = IntArray(EqLayout.SLOTS)
-    private val running = BooleanArray(EqLayout.SLOTS)
+    private val activeSlots = IntArray(BANDS)
+    private val running = BooleanArray(BANDS)
 
-    /** Two integrator states per section, per channel. */
+    /** Two integrator states per band, per channel. */
     private var state = FloatArray(0)
 
     /** Output trim per channel: make-up attenuation, and balance where stereo. */
@@ -85,7 +88,7 @@ internal class DesktopEqualizer {
         if (channels == this.channels && sampleRate == this.sampleRate) return
         this.channels = channels.coerceAtLeast(1)
         this.sampleRate = sampleRate
-        state = FloatArray(this.channels * EqLayout.SLOTS * 2)
+        state = FloatArray(this.channels * BANDS * 2)
         channelGain = FloatArray(this.channels) { 1f }
         running.fill(false)
         limiter.configure(sampleRate)
@@ -118,7 +121,7 @@ internal class DesktopEqualizer {
             val remaining = count - index
             val block_ = min(remaining, GLIDE_FRAMES * channels)
             glideTowards(tuning)
-            val active = prepareSections()
+            val active = prepareSections(tuning)
             prepareChannelGains()
 
             var at = index
@@ -151,21 +154,42 @@ internal class DesktopEqualizer {
 
     private fun snapToTarget() {
         val tuning = target
-        tuning.curve.gainsDb.copyInto(currentGainDb)
-        tuning.curve.qs.copyInto(currentQ)
-        currentPreampDb = tuning.curve.preampDb
+        val curve = tuning.curve
+        val count = curve.bandCount
+        for (i in 0 until BANDS) {
+            if (i < count) {
+                currentTypes[i] = curve.bandTypes[i]
+                currentFreqHz[i] = curve.bandFreqsHz[i].coerceAtLeast(MIN_HZ)
+                currentGainDb[i] = curve.bandGainsDb[i]
+                currentQ[i] = curve.bandQs[i].coerceAtLeast(MIN_Q)
+            } else {
+                currentTypes[i] = TYPE_PEAK
+                currentFreqHz[i] = 1_000f
+                currentGainDb[i] = 0f
+                currentQ[i] = 0.707f
+            }
+        }
+        currentPreampDb = curve.preampDb
         currentBalance = tuning.balance
     }
 
     private fun glideTowards(tuning: Tuning) {
-        for (slot in 0 until EqLayout.SLOTS) {
-            // Decibels, not linear gain: it is the perceptual unit, and it puts the resting point
-            // at zero so a band crossing from cut to boost passes through flat.
-            currentGainDb[slot] = linearGlide(currentGainDb[slot], tuning.curve.gainsDb[slot])
-            // Q the other way round — a bandwidth halves and doubles, it does not step.
-            currentQ[slot] = geometricGlide(currentQ[slot], tuning.curve.qs[slot])
+        val curve = tuning.curve
+        val count = curve.bandCount
+        for (i in 0 until BANDS) {
+            if (i < count) {
+                currentTypes[i] = curve.bandTypes[i]
+                // Decibels, not linear gain: it is the perceptual unit, and it puts the resting point
+                // at zero so a band crossing from cut to boost passes through flat.
+                currentGainDb[i] = linearGlide(currentGainDb[i], curve.bandGainsDb[i])
+                // Frequency and Q the other way round — a bandwidth halves and doubles, it does not step.
+                currentFreqHz[i] = geometricGlide(currentFreqHz[i], curve.bandFreqsHz[i].coerceAtLeast(MIN_HZ))
+                currentQ[i] = geometricGlide(currentQ[i], curve.bandQs[i].coerceAtLeast(MIN_Q))
+            } else {
+                currentGainDb[i] = linearGlide(currentGainDb[i], 0f)
+            }
         }
-        currentPreampDb = linearGlide(currentPreampDb, tuning.curve.preampDb)
+        currentPreampDb = linearGlide(currentPreampDb, curve.preampDb)
         currentBalance = linearGlide(currentBalance, tuning.balance)
     }
 
@@ -178,16 +202,23 @@ internal class DesktopEqualizer {
         return exp(from + (to - from) * GLIDE_RATE)
     }
 
-    private fun isFlat(tuning: Tuning): Boolean =
-        abs(tuning.balance) < SETTLED_BALANCE &&
-            abs(tuning.curve.preampDb) < SETTLED_DB &&
-            tuning.curve.gainsDb.all { abs(it) < SETTLED_DB }
+    private fun isFlat(tuning: Tuning): Boolean {
+        if (abs(tuning.balance) >= SETTLED_BALANCE) return false
+        if (abs(tuning.curve.preampDb) >= SETTLED_DB) return false
+        val count = tuning.curve.bandCount
+        for (i in 0 until count) {
+            if (abs(tuning.curve.bandGainsDb[i]) >= SETTLED_DB) return false
+        }
+        return true
+    }
 
     private fun isSettled(tuning: Tuning): Boolean {
         if (abs(currentBalance - tuning.balance) >= SETTLED_BALANCE) return false
         if (abs(currentPreampDb - tuning.curve.preampDb) >= SETTLED_DB) return false
-        for (slot in 0 until EqLayout.SLOTS) {
-            if (abs(currentGainDb[slot] - tuning.curve.gainsDb[slot]) >= SETTLED_DB) return false
+        val count = tuning.curve.bandCount
+        for (i in 0 until BANDS) {
+            val targetGain = if (i < count) tuning.curve.bandGainsDb[i] else 0f
+            if (abs(currentGainDb[i] - targetGain) >= SETTLED_DB) return false
         }
         return true
     }
@@ -197,14 +228,14 @@ internal class DesktopEqualizer {
     /**
      * Which sections are doing anything, with their coefficients brought up to date.
      *
-     * A section at 0 dB is arithmetically a wire, so skipping it costs nothing and saves the whole
-     * cascade while the other tab's half of [EqLayout] sits idle. Its state is cleared on the way
-     * out rather than left stale.
+     * A section at 0 dB is arithmetically a wire, so skipping it costs nothing. Its state is
+     * cleared on the way out rather than left stale.
      */
-    private fun prepareSections(): Int {
+    private fun prepareSections(tuning: Tuning): Int {
+        val count = tuning.curve.bandCount
         var active = 0
-        for (slot in 0 until EqLayout.SLOTS) {
-            if (abs(currentGainDb[slot]) >= SETTLED_DB) {
+        for (slot in 0 until BANDS) {
+            if (slot < count && abs(currentGainDb[slot]) >= SETTLED_DB) {
                 updateCoefficients(slot)
                 activeSlots[active++] = slot
                 running[slot] = true
@@ -217,28 +248,28 @@ internal class DesktopEqualizer {
     }
 
     private fun updateCoefficients(slot: Int) {
-        val spec = EqLayout.slots[slot]
         val a = 10f.pow(currentGainDb[slot] / 40f)
         val q = currentQ[slot].coerceAtLeast(MIN_Q)
-        val base = tan(PI * usableFrequency(spec.frequencyHz) / sampleRate).toFloat()
+        val base = tan(PI * usableFrequency(currentFreqHz[slot]) / sampleRate).toFloat()
         val g: Float
         val k: Float
-        when (spec.kind) {
-            FilterKind.BELL -> {
+        when (currentTypes[slot]) {
+            EqBandType.PEAK.ordinal -> {
                 g = base
                 k = 1f / (q * a)
                 mixInput[slot] = 1f
                 mixBand[slot] = k * (a * a - 1f)
                 mixLow[slot] = 0f
             }
-            FilterKind.LOW_SHELF -> {
+            EqBandType.LOW_SHELF.ordinal -> {
                 g = base / sqrt(a)
                 k = 1f / q
                 mixInput[slot] = 1f
                 mixBand[slot] = k * (a - 1f)
                 mixLow[slot] = a * a - 1f
             }
-            FilterKind.HIGH_SHELF -> {
+            else -> {
+                // HIGH_SHELF
                 g = base * sqrt(a)
                 k = 1f / q
                 mixInput[slot] = a * a
@@ -271,7 +302,7 @@ internal class DesktopEqualizer {
     // ---- Filter ------------------------------------------------------------
 
     private fun section(slot: Int, channel: Int, input: Float): Float {
-        val i = (channel * EqLayout.SLOTS + slot) * 2
+        val i = (channel * BANDS + slot) * 2
         val ic1 = state[i]
         val ic2 = state[i + 1]
         val v3 = input - ic2
@@ -284,7 +315,7 @@ internal class DesktopEqualizer {
 
     private fun clearState(slot: Int) {
         for (channel in 0 until channels) {
-            val i = (channel * EqLayout.SLOTS + slot) * 2
+            val i = (channel * BANDS + slot) * 2
             state[i] = 0f
             state[i + 1] = 0f
         }
@@ -301,7 +332,7 @@ internal class DesktopEqualizer {
         for (index in 0 until active) {
             val slot = activeSlots[index]
             for (channel in 0 until channels) {
-                val i = (channel * EqLayout.SLOTS + slot) * 2
+                val i = (channel * BANDS + slot) * 2
                 if (abs(state[i]) < DENORMAL_FLOOR) state[i] = 0f
                 if (abs(state[i + 1]) < DENORMAL_FLOOR) state[i + 1] = 0f
             }
@@ -311,6 +342,10 @@ internal class DesktopEqualizer {
     internal companion object {
         /** Frames between coefficient updates. ~1.5 ms at 44.1 kHz. */
         const val GLIDE_FRAMES = 64
+
+        private const val BANDS = ParametricEq.MAX_EQ_BANDS
+
+        private val TYPE_PEAK = EqBandType.PEAK.ordinal
 
         /** Per-sub-block glide fraction. ~18 ms time constant — a fast drag still tracks. */
         private const val GLIDE_RATE = 0.08f

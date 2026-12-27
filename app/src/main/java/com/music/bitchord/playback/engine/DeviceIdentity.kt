@@ -2,7 +2,84 @@ package com.music.bitchord.playback.engine
 
 import android.media.AudioDeviceInfo
 import android.os.Build
+import com.music.bitchord.playback.AudioRouting
 import java.security.MessageDigest
+
+/**
+ * Raw car-detection inputs, all optional and fail-safe.
+ *
+ * [connectionState] is androidx.car.app.connection.CarConnection's state
+ * (0 = not connected, 1 = native automotive, 2 = projected Android Auto) or
+ * null when the probe could not read it. [uiModeCar] is only a weak hint: on
+ * its own it never changes the device category.
+ */
+data class CarSignals(
+    val bluetoothCar: Boolean = false,
+    val connectionState: Int? = null,
+    val automotive: Boolean = false,
+    val uiModeCar: Boolean = false,
+    val source: String = "none",
+    val error: String? = null,
+) {
+    companion object {
+        val NONE = CarSignals()
+    }
+}
+
+/** Result of car category detection, including why it decided that way (for diagnostics). */
+data class CarDecision(
+    val category: DeviceCategory,
+    val reason: String,
+    /** True when only weak or missing signals were available and the old category was kept. */
+    val uncertain: Boolean = false,
+)
+
+/**
+ * Pure car-category detection over a base category and [CarSignals].
+ *
+ * Rules:
+ * - Bluetooth sink with class AUDIO_VIDEO_CAR_AUDIO -> CAR_BLUETOOTH.
+ * - CarConnection projected/native or an Android Automotive head unit ->
+ *   CAR_PROJECTION (the API exposes no car name, so the key uses a generic id).
+ * - UiModeManager car mode alone is a weak signal: keep the previous category
+ *   and report [CarDecision.uncertain] so a real car can be diagnosed.
+ */
+object CarDetection {
+    const val CONNECTION_NOT_CONNECTED = 0
+    const val CONNECTION_NATIVE = 1
+    const val CONNECTION_PROJECTED = 2
+
+    fun decide(baseCategory: DeviceCategory, signals: CarSignals): CarDecision {
+        if (signals.bluetoothCar && baseCategory == DeviceCategory.BLUETOOTH) {
+            return CarDecision(DeviceCategory.CAR_BLUETOOTH, "bluetooth_class_car_audio")
+        }
+        if (signals.projectionActive()) {
+            val reason = when {
+                signals.connectionState == CONNECTION_PROJECTED -> "car_connection_projected"
+                signals.connectionState == CONNECTION_NATIVE -> "car_connection_native"
+                signals.automotive -> "automotive_head_unit"
+                else -> "car_connection_connected"
+            }
+            return CarDecision(DeviceCategory.CAR_PROJECTION, reason)
+        }
+        val connectionNote = when (signals.connectionState) {
+            null -> "car_connection_unavailable"
+            CONNECTION_NOT_CONNECTED -> "car_connection_not_connected"
+            else -> "car_connection_other_${signals.connectionState}"
+        }
+        if (signals.uiModeCar) {
+            return CarDecision(
+                category = baseCategory,
+                reason = "ui_mode_car_only_weak_fallback:$connectionNote",
+                uncertain = true,
+            )
+        }
+        return CarDecision(baseCategory, "no_car_signal:$connectionNote")
+    }
+
+    private fun CarSignals.projectionActive(): Boolean =
+        automotive || connectionState == CONNECTION_PROJECTED || connectionState == CONNECTION_NATIVE
+}
 
 /** Fakeable device description for the pure identity function. */
 data class DeviceDescriptor(
@@ -10,6 +87,14 @@ data class DeviceDescriptor(
     val productName: String = "",
     /** Raw hardware address (for example a Bluetooth MAC). Hashed and never stored. */
     val address: String? = null,
+    /** True when the Bluetooth sink reports class AUDIO_VIDEO_CAR_AUDIO. */
+    val carAudio: Boolean = false,
+    /** CarConnection state, or null when unknown/unavailable. */
+    val connectionState: Int? = null,
+    val automotive: Boolean = false,
+    val uiModeCar: Boolean = false,
+    /** Name of the car, only if a platform API exposes one (CarConnection does not). */
+    val carName: String = "",
 )
 
 /** The stable identity exposed for the active output device. */
@@ -26,14 +111,28 @@ data class DeviceIdentity(
  * address. A raw MAC address is never stored in the key or state. The hash is
  * omitted when no usable address exists (built-in speaker, wired, or Android's
  * anonymised Bluetooth address).
+ *
+ * Car keys follow the same rules where the device has a name:
+ * - CAR_BLUETOOTH: `car_bt_<normalised name>_<address hash>`.
+ * - CAR_PROJECTION: `car_projection_<normalised car name>` when an API gives
+ *   one, else `car_projection_android_auto` (no address hash).
  */
 object DeviceIdentityFactory {
 
     private const val HASH_HEX_CHARS = 6
+    private const val GENERIC_PROJECTION_NAME = "android_auto"
 
     fun deviceKey(descriptor: DeviceDescriptor): String {
-        val category = descriptor.category
+        val decision = detect(descriptor)
+        return deviceKeyFor(decision.category, descriptor)
+    }
+
+    private fun deviceKeyFor(category: DeviceCategory, descriptor: DeviceDescriptor): String {
         if (category == DeviceCategory.BUILTIN_SPEAKER) return "builtin_speaker"
+        if (category == DeviceCategory.CAR_PROJECTION) {
+            val name = normalizeProductName(descriptor.carName).ifEmpty { GENERIC_PROJECTION_NAME }
+            return "car_projection_$name"
+        }
         val hash = addressHash(descriptor.address)
         if (category == DeviceCategory.WIRED) {
             return if (hash != null) "wired_headset_$hash" else "wired_headset"
@@ -45,24 +144,35 @@ object DeviceIdentityFactory {
     }
 
     fun identity(descriptor: DeviceDescriptor): DeviceIdentity {
-        val key = deviceKey(descriptor)
-        val displayName = displayName(descriptor)
-        return DeviceIdentity(displayName = displayName, deviceKey = key, category = descriptor.category)
+        val decision = detect(descriptor)
+        val key = deviceKeyFor(decision.category, descriptor)
+        val displayName = displayNameFor(decision.category, descriptor)
+        return DeviceIdentity(displayName = displayName, deviceKey = key, category = decision.category)
     }
 
-    fun displayName(descriptor: DeviceDescriptor): String {
+    fun detect(descriptor: DeviceDescriptor): CarDecision = CarDetection.decide(
+        descriptor.category,
+        CarSignals(
+            bluetoothCar = descriptor.carAudio,
+            connectionState = descriptor.connectionState,
+            automotive = descriptor.automotive,
+            uiModeCar = descriptor.uiModeCar,
+        ),
+    )
+
+    fun displayName(descriptor: DeviceDescriptor): String =
+        displayNameFor(detect(descriptor).category, descriptor)
+
+    private fun displayNameFor(category: DeviceCategory, descriptor: DeviceDescriptor): String {
         val name = descriptor.productName.trim()
-        if (name.isNotEmpty() && descriptor.category != DeviceCategory.BUILTIN_SPEAKER &&
-            descriptor.category != DeviceCategory.WIRED
-        ) {
-            return name
-        }
-        return when (descriptor.category) {
+        return when (category) {
             DeviceCategory.BUILTIN_SPEAKER -> "Built-in speaker"
             DeviceCategory.WIRED -> "Wired headset"
-            DeviceCategory.BLUETOOTH -> "Bluetooth device"
-            DeviceCategory.USB -> "USB audio device"
+            DeviceCategory.BLUETOOTH -> name.ifEmpty { "Bluetooth device" }
+            DeviceCategory.USB -> name.ifEmpty { "USB audio device" }
             DeviceCategory.OTHER -> name.ifEmpty { "Audio device" }
+            DeviceCategory.CAR_BLUETOOTH -> name.ifEmpty { "Bluetooth car" }
+            DeviceCategory.CAR_PROJECTION -> descriptor.carName.trim().ifEmpty { "Android Auto" }
         }
     }
 
@@ -102,12 +212,24 @@ object DeviceIdentityFactory {
      * Adapter for a real [AudioDeviceInfo]. Product names for the built-in
      * speaker and wired outputs are the phone model, not the device, so they
      * are dropped to match [com.music.bitchord.playback.AudioRouting].
+     *
+     * Every platform read is guarded; a Bluetooth security failure gives a
+     * name-only key instead of throwing. Car signals come from the injected
+     * probe plus [AudioRouting]'s AUDIO_VIDEO_CAR_AUDIO class check.
      */
-    fun fromAudioDeviceInfo(info: AudioDeviceInfo): DeviceIdentity {
+    fun fromAudioDeviceInfo(
+        info: AudioDeviceInfo,
+        carSignals: CarSignals = CarSignals.NONE,
+    ): DeviceIdentity {
         val type = try {
             info.type
         } catch (_: Throwable) {
             AudioDeviceInfo.TYPE_UNKNOWN
+        }
+        val bluetoothCar = try {
+            AudioRouting.isCarAudioSink(info)
+        } catch (_: Throwable) {
+            false
         }
         return fromFields(
             type = type,
@@ -132,7 +254,23 @@ object DeviceIdentityFactory {
                     null
                 }
             },
+            carSignals = carSignals.copy(bluetoothCar = carSignals.bluetoothCar || bluetoothCar),
         )
+    }
+
+    /** Category decision for a real [AudioDeviceInfo]; every read is guarded. */
+    fun detectForAudioDeviceInfo(info: AudioDeviceInfo, carSignals: CarSignals = CarSignals.NONE): CarDecision {
+        val base = try {
+            categoryOf(info.type)
+        } catch (_: Throwable) {
+            DeviceCategory.OTHER
+        }
+        val bluetoothCar = try {
+            AudioRouting.isCarAudioSink(info)
+        } catch (_: Throwable) {
+            false
+        }
+        return CarDetection.decide(base, carSignals.copy(bluetoothCar = carSignals.bluetoothCar || bluetoothCar))
     }
 
     /** Field-accessor variant of [fromAudioDeviceInfo]; every read is guarded. */
@@ -140,6 +278,7 @@ object DeviceIdentityFactory {
         type: Int,
         productName: () -> CharSequence?,
         address: () -> String?,
+        carSignals: CarSignals = CarSignals.NONE,
     ): DeviceIdentity {
         val category = categoryOf(type)
         val rawName = try {
@@ -156,7 +295,17 @@ object DeviceIdentityFactory {
         } catch (_: Throwable) {
             null
         }
-        return identity(DeviceDescriptor(category, name, addr))
+        return identity(
+            DeviceDescriptor(
+                category = category,
+                productName = name,
+                address = addr,
+                carAudio = carSignals.bluetoothCar,
+                connectionState = carSignals.connectionState,
+                automotive = carSignals.automotive,
+                uiModeCar = carSignals.uiModeCar,
+            ),
+        )
     }
 
     fun categoryOf(deviceType: Int): DeviceCategory = when (deviceType) {
@@ -184,6 +333,8 @@ object DeviceIdentityFactory {
         DeviceCategory.WIRED -> "headset"
         DeviceCategory.USB -> "dac"
         DeviceCategory.BLUETOOTH -> "device"
+        DeviceCategory.CAR_BLUETOOTH -> "device"
+        DeviceCategory.CAR_PROJECTION -> GENERIC_PROJECTION_NAME
         DeviceCategory.OTHER -> "device"
         DeviceCategory.BUILTIN_SPEAKER -> ""
     }

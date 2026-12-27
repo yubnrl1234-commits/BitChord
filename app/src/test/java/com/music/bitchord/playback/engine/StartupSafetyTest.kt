@@ -1,7 +1,7 @@
 package com.music.bitchord.playback.engine
 
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.audio.AnalysisTap
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -62,26 +62,26 @@ class StartupSafetyTest {
             "NaN,NaN,NaN",
         )
         for (fixture in fixtures) {
-            val parsed = AppSettings.parseEqualizerBands(fixture)
-            assertEquals("band count for '$fixture'", EqLayout.MANUAL_COUNT, parsed.size)
+            val parsed = AppSettings.parseLegacyEqualizerBands(fixture)
+            assertEquals("band count for '$fixture'", EqGrid15.LEGACY_CENTRES_HZ.size, parsed.size)
             assertTrue("all values finite for '$fixture'", parsed.all { it.isFinite() })
             assertTrue(
                 "all values in range for '$fixture'",
-                parsed.all { it >= -EqLayout.MANUAL_RANGE_DB && it <= EqLayout.MANUAL_RANGE_DB },
+                parsed.all { it >= -EqGrid15.RANGE_DB && it <= EqGrid15.RANGE_DB },
             )
         }
         // A malformed token must keep its slot instead of shifting later bands.
-        val shifted = AppSettings.parseEqualizerBands("bad,1,-2")
+        val shifted = AppSettings.parseLegacyEqualizerBands("bad,1,-2")
         assertEquals(0f, shifted[0], 0f)
         assertEquals(1f, shifted[1], 0f)
         assertEquals(-2f, shifted[2], 0f)
         // Non-finite values must become 0 dB, never NaN.
-        val nonFinite = AppSettings.parseEqualizerBands("NaN,Infinity,-Infinity")
+        val nonFinite = AppSettings.parseLegacyEqualizerBands("NaN,Infinity,-Infinity")
         assertEquals(0f, nonFinite[0], 0f)
         assertEquals(0f, nonFinite[1], 0f)
         assertEquals(0f, nonFinite[2], 0f)
         // Legacy 7-slot CSV (the old fixed layout) keeps all seven values.
-        val legacy = AppSettings.parseEqualizerBands("3.5,-2,1,0,4,2,-1")
+        val legacy = AppSettings.parseLegacyEqualizerBands("3.5,-2,1,0,4,2,-1")
         assertEquals(7, legacy.size)
         assertEquals(3.5f, legacy[0], 0f)
         assertEquals(-2f, legacy[1], 0f)

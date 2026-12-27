@@ -112,6 +112,18 @@ data class StageDiagnostics(
     val worstPercent: Float,
 )
 
+/** Raw platform values for car detection, shown on the Audio diagnostics screen. */
+data class CarDiagnosticsInfo(
+    val outputDeviceType: Int = 0,
+    val outputDeviceTypeName: String = "unknown",
+    val productName: String = "",
+    val carConnectionState: String = "unavailable",
+    val uiModeCar: Boolean = false,
+    val automotive: Boolean = false,
+    val detectionCategory: String = "unknown",
+    val detectionReason: String = "not resolved",
+)
+
 data class AudioDiagnosticsReport(
     val sampleRate: Int = 0,
     val blockFrames: Int = 0,
@@ -129,6 +141,7 @@ data class AudioDiagnosticsReport(
     val warmthOversampling: Int = 0,
     val convolverIrFrames: Int = 0,
     val stages: List<StageDiagnostics> = emptyList(),
+    val car: CarDiagnosticsInfo? = null,
 ) {
     fun toText(): String = buildString {
         appendLine("BitChord audio diagnostics")
@@ -142,6 +155,12 @@ data class AudioDiagnosticsReport(
         appendLine("active quality reductions: ${if (qualityReductions.isEmpty()) "none" else qualityReductions.joinToString()}")
         appendLine("warmth oversampling: ${if (warmthOversampling == 0) "inactive" else "${warmthOversampling}x"}")
         appendLine("convolver IR frames: $convolverIrFrames")
+        car?.let { c ->
+            appendLine("output device: type ${c.outputDeviceType} (${c.outputDeviceTypeName}) product \"${c.productName}\"")
+            appendLine("CarConnection state: ${c.carConnectionState}")
+            appendLine("UI mode car: ${if (c.uiModeCar) "yes" else "no"}  automotive feature: ${if (c.automotive) "yes" else "no"}")
+            appendLine("car detection: ${c.detectionCategory} (${c.detectionReason})")
+        }
         appendLine("per-stage (avg / worst):")
         for (s in stages) {
             appendLine(
@@ -166,6 +185,9 @@ object AudioDiagnostics {
     @Volatile var underrunProvider: (() -> Int?)? = null
     @Volatile var outputEncoding: String = "unknown"
 
+    /** Latest raw car-detection values, written by PlaybackService when the output device resolves. */
+    @Volatile var carInfo: CarDiagnosticsInfo? = null
+
     private val underruns = AtomicLong(0L)
 
     /** Called from Media3's audio underrun callback (AudioTrack ran dry). */
@@ -179,7 +201,7 @@ object AudioDiagnostics {
         val chain = runCatching { chainProvider?.invoke() }.getOrNull()
         val underrunCount = runCatching { underrunProvider?.invoke() }.getOrNull()?.toLong() ?: underruns.get()
         if (chain == null) {
-            return AudioDiagnosticsReport(outputEncoding = outputEncoding, underruns = underrunCount)
+            return AudioDiagnosticsReport(outputEncoding = outputEncoding, underruns = underrunCount, car = carInfo)
         }
         val m = chain.metrics
         val sr = m.sampleRate.coerceAtLeast(1)
@@ -223,6 +245,7 @@ object AudioDiagnostics {
             warmthOversampling = if (chain.analogWarmth.isActive) chain.analogWarmth.oversamplingFactor else 0,
             convolverIrFrames = chain.convolver.irFrames,
             stages = stages,
+            car = carInfo,
         )
     }
 

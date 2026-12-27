@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -61,7 +63,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.ui.tv.components.TvButton
 import com.music.bitchord.ui.tv.components.TvDialog
@@ -85,9 +87,9 @@ private enum class EqTab(val label: String) {
 }
 
 /**
- * The equalizer as a tvOS sheet: on/off at the top, then either seven band
- * faders (left and right pick a band, up and down set its gain, select resets
- * it) or the list of presets.
+ * The equalizer as a tvOS sheet on the shared 15-band grid: on/off at the top,
+ * then either fifteen band faders (left and right scroll, up and down set the
+ * focused band's gain, select resets it) or the list of presets.
  */
 @Composable
 fun TvEqualizerDialog(
@@ -136,11 +138,13 @@ fun TvEqualizerDialog(
         when (tab) {
             EqTab.BANDS -> {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    EqLayout.MANUAL_BANDS_HZ.forEachIndexed { index, hz ->
+                    EqGrid15.CENTERS_HZ.forEachIndexed { index, hz ->
                         TvBandFader(
                             hz = hz,
                             gainDb = bands.getOrElse(index) { 0f },
@@ -172,7 +176,7 @@ fun TvEqualizerDialog(
                 TvButton(
                     text = "Reset All",
                     onClick = {
-                        AppSettings.setEqualizerBands(List(EqLayout.MANUAL_COUNT) { 0f })
+                        AppSettings.setEqualizerBands(List(EqGrid15.BANDS) { 0f })
                         AppSettings.setEqualizerPreset(EqualizerPreset.FLAT)
                     },
                 )
@@ -230,7 +234,7 @@ private fun TvBandFader(
         label = "bandFaderScale",
     )
 
-    val maxDb = EqLayout.MANUAL_RANGE_DB // 12 dB
+    val maxDb = EqGrid15.RANGE_DB // 12 dB
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,

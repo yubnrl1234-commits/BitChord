@@ -74,6 +74,13 @@ data class LearnedOffsets(
  *
  * Learned offsets are applied only after [MIN_SAMPLES_FOR_APPLY] samples,
  * scaled by confidence and hard-clamped to +/-[MAX_OFFSET_DB] (3 dB).
+ *
+ * Car profiles use this exact model with the schema unchanged and are isolated
+ * by deviceKey, like every other device. Extension point for a cheap
+ * per-profile context bucket (for example driving speed): a future schema
+ * version can append context features to [FEATURES] and multiply the feature
+ * vector by a bucket indicator; speed context is intentionally not collected
+ * yet, so no persisted field is added now.
  */
 class DeviceTasteModel(val deviceKey: String) {
 

@@ -1124,8 +1124,8 @@ class PrecisionAudioSinkTest {
             .build()
         sink.configure(AudioSink.AudioSinkConfig.Builder(format).build())
 
-        // Set high preamp (+6 dB ~= 2x gain)
-        eq.setTuning(enabled = true, com.music.bitchord.playback.EqCurve(FloatArray(10), FloatArray(10), 6.0f), balance = 0f)
+        // A live curve so the EQ stage (and its limiter) runs
+        eq.setTuning(enabled = true, com.music.bitchord.playback.EqGrid15.curve(List(15) { 0f }.toMutableList().also { it[8] = 12f }), balance = 0f)
 
         val frameCount = 2048
         val inputBuffer = ByteBuffer.allocateDirect(frameCount * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
@@ -1142,9 +1142,11 @@ class PrecisionAudioSinkTest {
         delegateBuffer!!.position((frameCount - 1) * 2 * 4)
         val leftSample = delegateBuffer.getFloat()
         val rightSample = delegateBuffer.getFloat()
-        // With +6dB preamp (~1.995x), 0.25f becomes ~0.50f
-        assertEquals(0.5f, leftSample, 0.05f)
-        assertEquals(0.5f, rightSample, 0.05f)
+        // The +12 dB band's auto pre-amp is -12 dB (~0.25x); DC sits off the
+        // bell's centre, so the steady-state sample is ~0.046 and the glide
+        // from unity is still partly under way at the end of this block.
+        assertEquals(0.0625f, leftSample, 0.02f)
+        assertEquals(0.0625f, rightSample, 0.02f)
     }
 
     @Test
@@ -1162,8 +1164,8 @@ class PrecisionAudioSinkTest {
             .build()
         sink.configure(AudioSink.AudioSinkConfig.Builder(format).build())
 
-        // Set high preamp (+6 dB ~= 2x gain)
-        eq.setTuning(enabled = true, com.music.bitchord.playback.EqCurve(FloatArray(10), FloatArray(10), 6.0f), balance = 0f)
+        // A live curve so the EQ stage (and its limiter) runs
+        eq.setTuning(enabled = true, com.music.bitchord.playback.EqGrid15.curve(List(15) { 0f }.toMutableList().also { it[8] = 12f }), balance = 0f)
 
         val frameCount = 2048
         val inputBuffer = ByteBuffer.allocateDirect(frameCount * 2 * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -1181,9 +1183,9 @@ class PrecisionAudioSinkTest {
         delegateBuffer!!.position((frameCount - 1) * 2 * 2)
         val leftSample = delegateBuffer.getShort()
         val rightSample = delegateBuffer.getShort()
-        // 8192 with +6dB preamp (~2x) becomes ~16384 in PCM16
-        assertEquals(16384f, leftSample.toFloat(), 1500f)
-        assertEquals(16384f, rightSample.toFloat(), 1500f)
+        // Same curve: the auto pre-amp pulls the off-centre DC down towards 2048.
+        assertEquals(2048f, leftSample.toFloat(), 500f)
+        assertEquals(2048f, rightSample.toFloat(), 500f)
     }
 
     @Test

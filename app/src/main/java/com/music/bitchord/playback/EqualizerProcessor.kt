@@ -24,9 +24,8 @@ import kotlin.math.tan
  *
  * Up to [ParametricEq.MAX_EQ_BANDS] free-form bands arrive in an [EqCurve]:
  * peaking bells, low shelves and high shelves, each with its own frequency,
- * gain and Q. Legacy curves built from the fixed [EqLayout] slots are mapped
- * into the same representation at construction, so old settings and presets
- * sound identical.
+ * gain and Q. The 15-band graphic view, the tone macro and the presets all
+ * produce the same band representation; there is no fixed-slot code path.
  *
  * Balance is an output trim rather than an extra section, and does not run at
  * all for mono files — see [prepareChannelGains].

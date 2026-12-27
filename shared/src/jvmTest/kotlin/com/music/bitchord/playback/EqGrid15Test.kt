@@ -112,15 +112,33 @@ class EqGrid15Test {
     }
 
     @Test
+    fun `each preset keeps the old response within 0_5 dB at every old centre`() {
+        for (preset in EqualizerPreset.entries.filter { it != EqualizerPreset.CUSTOM }) {
+            assertEquals("${preset.name} band count", 15, preset.bandsDb.size)
+            assertTrue(
+                "${preset.name} must be rounded to 0.5 dB",
+                preset.bandsDb.all { abs(it * 2f - (it * 2f).toInt()) < 1e-4f },
+            )
+            val oldBands = LegacyEqReference.manualCurve(LegacyEqReference.PRESET_GAINS.getValue(preset.name))
+            val newBands = EqGrid15.bands(preset.bands)
+            for (hz in LegacyEqReference.MANUAL_HZ) {
+                val before = ParametricEq.responseDb(oldBands, hz)
+                val after = ParametricEq.responseDb(newBands, hz)
+                assertEquals("${preset.name} at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
+            }
+        }
+    }
+
+    @Test
     fun `legacy seven slider fixture migrates within 0_5 dB at every old centre`() {
         val fixture = "6,4,0,-2,1,2,3"
         val legacyBands = fixture.split(",").map { it.toFloat() }
-        val oldCurve = manualCurve(legacyBands)
+        val oldBands = LegacyEqReference.manualCurve(legacyBands)
         val migrated = EqGrid15.migrateLegacyBands(legacyBands)
         assertEquals(15, migrated.size)
         val newBands = EqGrid15.bands(migrated)
-        for (hz in EqLayout.MANUAL_BANDS_HZ) {
-            val before = ParametricEq.responseDb(oldCurve.bands(), hz)
+        for (hz in LegacyEqReference.MANUAL_HZ) {
+            val before = ParametricEq.responseDb(oldBands, hz)
             val after = ParametricEq.responseDb(newBands, hz)
             assertEquals("legacy fixture at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
         }
@@ -128,30 +146,73 @@ class EqGrid15Test {
 
     @Test
     fun `legacy tone pad fixture migrates within 0_5 dB at old band centres`() {
-        val oldCurve = toneCurve(x = 3, y = -2, focused = true)
+        val oldBands = LegacyEqReference.toneCurve(x = 3, y = -2, focused = true)
         val migrated = EqGrid15.migrateLegacyTone(3, -2, true)
+        assertEquals(migrated, TonePad.gains(3, -2, true))
         val newBands = EqGrid15.bands(migrated)
-        val centres = EqLayout.MANUAL_BANDS_HZ.toList() + listOf(250f, 1_000f, 4_000f)
+        val centres = LegacyEqReference.MANUAL_HZ.toList() + listOf(250f, 1_000f, 4_000f)
         for (hz in centres) {
-            val before = ParametricEq.responseDb(oldCurve.bands(), hz)
+            val before = ParametricEq.responseDb(oldBands, hz)
             val after = ParametricEq.responseDb(newBands, hz)
             assertEquals("tone fixture at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
         }
     }
 
     @Test
-    fun `real legacy presets migrate within 0_5 dB at old centres`() {
-        for (preset in EqualizerPreset.entries.filter { it != EqualizerPreset.CUSTOM }) {
-            val oldCurve = manualCurve(preset.bands)
-            val migrated = EqGrid15.migratePreset(preset)
-            assertEquals(15, migrated.size)
-            val newBands = EqGrid15.bands(migrated)
-            for (hz in EqLayout.MANUAL_BANDS_HZ) {
-                val before = ParametricEq.responseDb(oldCurve.bands(), hz)
-                val after = ParametricEq.responseDb(newBands, hz)
-                assertEquals("${preset.name} at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
-            }
-        }
+    fun `tone macro spans fifteen bands and never writes into user slider gains`() {
+        val sliders = List(15) { i -> if (i == 8) 4f else 0f }
+        val manual = EqState(
+            user = UserEqLayer(mode = UserEqMode.MANUAL, grid15BandsDb = sliders, enabled = true),
+        )
+        val before = EqComposer.compose(manual)
+        // Moving the tone puck changes the Dynamic curve and its own contribution only.
+        val dynamic = EqState(
+            user = manual.user.copy(mode = UserEqMode.DYNAMIC, toneX = 4, toneY = -3, focused = true),
+        )
+        val after = EqComposer.compose(dynamic)
+        assertEquals(sliders, dynamic.user.grid15BandsDb)
+        assertEquals(sliders, manual.user.grid15BandsDb)
+        assertTrue("tone contribution must be present", after.toneDb.any { abs(it) > 0.5f })
+        assertTrue("tone curve must be fifteen bands", EqGrid15.bands(TonePad.gains(4, -3, true)).size == 15)
+        // The manual curve is unchanged by the tone fields.
+        val manualWithToneSet = manual.copy(user = manual.user.copy(toneX = 4, toneY = -3, focused = true))
+        assertEquals(before.userDb, EqComposer.compose(manualWithToneSet).userDb)
+        assertEquals(sliders, EqComposer.compose(manualWithToneSet).state.user.grid15BandsDb)
+    }
+
+    @Test
+    fun `advanced parametric bands are used instead of the fixed grid`() {
+        val custom = listOf(
+            EqBand(EqBandType.LOW_SHELF, 80f, 3f, 0.7f),
+            EqBand(EqBandType.PEAK, 1_200f, -4f, 2.2f),
+        )
+        val state = EqState(
+            user = UserEqLayer(mode = UserEqMode.MANUAL, advancedBands = custom, enabled = true),
+        )
+        val effective = EqComposer.compose(state)
+        assertEquals(2, effective.bandCount)
+        assertEquals(80f, effective.bands[0].freqHz, 0f)
+        assertEquals(EqBandType.LOW_SHELF, effective.bands[0].type)
+        assertEquals(-4f, effective.bands[1].gainDb, 0f)
+        assertFalse(effective.approximation.happened)
+    }
+
+    @Test
+    fun `advanced parametric bands stay active in dynamic mode`() {
+        val custom = listOf(EqBand(EqBandType.PEAK, 1_000f, 4f, 2f))
+        val state = EqState(
+            user = UserEqLayer(
+                mode = UserEqMode.DYNAMIC,
+                toneX = 4,
+                toneY = -3,
+                advancedBands = custom,
+                enabled = true,
+            ),
+        )
+        val effective = EqComposer.compose(state)
+        assertEquals(1, effective.bandCount)
+        assertEquals(1_000f, effective.bands[0].freqHz, 0f)
+        assertEquals(4f, effective.bands[0].gainDb, 0f)
     }
 
     @Test

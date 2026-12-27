@@ -1,7 +1,7 @@
 package com.music.bitchord.playback.audio
 
 import com.music.bitchord.playback.EqCurve
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqualizerProcessor
 import com.music.bitchord.playback.PeakLimiter
 import com.music.bitchord.playback.SpatialAudioProcessor
@@ -33,11 +33,10 @@ class FloatDspChainTest {
         val eq = EqualizerProcessor()
         eq.configure(sampleRate, 2)
 
-        // Boost 1 kHz band by +6 dB
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        gains[3] = 6.0f // 1000 Hz bell (slot 3)
-        eq.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        // Boost the 1 kHz grid band by +6 dB
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        gains[8] = 6.0f
+        eq.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         eq.flush()
 
         val frames = 256
@@ -62,11 +61,11 @@ class FloatDspChainTest {
         eq.configure(sampleRate, 2)
 
         val boostDb = 6.0f
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        val targetSlot = 3 // 1000 Hz bell (slot 3 in EqLayout)
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        val targetSlot = 8 // 1000 Hz grid band
         gains[targetSlot] = boostDb
-        eq.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        val curve = EqGrid15.curve(gains)
+        eq.setTuning(enabled = true, curve, balance = 0f)
         eq.flush()
 
         // Generate 1 kHz sine wave
@@ -91,28 +90,28 @@ class FloatDspChainTest {
         }
 
         val expectedGainLinear = Math.pow(10.0, (boostDb / 20.0)).toFloat()
-        val expectedPeak = inputAmp * expectedGainLinear
+        val makeUpLinear = Math.pow(10.0, (curve.preampDb / 20.0)).toFloat()
+        val expectedPeak = inputAmp * expectedGainLinear * makeUpLinear
         assertEquals("1 kHz center must be amplified by ~+6 dB", expectedPeak, peakOut, 0.08f)
     }
 
     @Test
-    fun `eq multiple simultaneous bands boost both low and high ends`() {
+    fun `eq multiple simultaneous bands cut both low and high ends`() {
         val eq = EqualizerProcessor()
         eq.configure(sampleRate, 2)
 
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        gains[0] = 6.0f // 60 Hz shelf
-        gains[9] = 6.0f // 14 kHz shelf
-        eq.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        gains[2] = -6.0f // 63 Hz bell
+        gains[14] = -6.0f // 16 kHz bell
+        eq.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         eq.flush()
 
         val frames = 1024
         val block = AudioBlock(channelCount = 2, capacityFrames = frames)
-        // Composite signal: 60 Hz + 14000 Hz
+        // Composite signal: 63 Hz + 16000 Hz
         for (f in 0 until frames) {
-            val s = (0.2 * sin(2.0 * PI * 60.0 * f / sampleRate) +
-                    0.2 * sin(2.0 * PI * 14000.0 * f / sampleRate)).toFloat()
+            val s = (0.2 * sin(2.0 * PI * 63.0 * f / sampleRate) +
+                    0.2 * sin(2.0 * PI * 16000.0 * f / sampleRate)).toFloat()
             block.samples[f * 2] = s
             block.samples[f * 2 + 1] = s
         }
@@ -125,7 +124,9 @@ class FloatDspChainTest {
             val amp = abs(block.samples[f * 2])
             if (amp > maxAmp) maxAmp = amp
         }
-        assertTrue("Simultaneous shelves must increase composite peak energy", maxAmp > 0.4f)
+        // Flat composite peaks near 0.4; both ends cut must bring it under that, not mute it.
+        assertTrue("Simultaneous cuts must reduce composite peak energy (got $maxAmp)", maxAmp < 0.3f)
+        assertTrue("Simultaneous cuts must not mute the signal (got $maxAmp)", maxAmp > 0.03f)
     }
 
     @Test
@@ -154,9 +155,7 @@ class FloatDspChainTest {
         val eq = EqualizerProcessor()
         eq.configure(sampleRate, 2)
 
-        val gains = FloatArray(EqLayout.SLOTS) { 3f }
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        eq.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        eq.setTuning(enabled = true, EqGrid15.curve(List(EqGrid15.BANDS) { 3f }), balance = 0f)
         eq.flush()
 
         val frames = 256
@@ -182,10 +181,9 @@ class FloatDspChainTest {
 
         // 16-bit resolution floor is ~3.05e-5. Test with 1.0e-7.
         val tinyVal = 1.0e-7f
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
         gains[5] = 6.0f
-        eq.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        eq.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         eq.flush()
 
         val frames = 128
@@ -379,17 +377,17 @@ class FloatDspChainTest {
         chain.configure(sampleRate, 2)
 
         chain.spatial.enabled = false
-        // Flat EQ with +3 dB preamp
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        chain.equalizer.setTuning(enabled = true, EqCurve(gains, qs, preampDb = 3.0f), balance = 0f)
+        // A tiny live band keeps the stage active with only a fraction of a dB of make-up.
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        gains[8] = 0.5f
+        chain.equalizer.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         chain.flush()
 
         val frames = 64
         val block = AudioBlock(channelCount = 2, capacityFrames = frames)
-        // Feed 0.9f; +3 dB preamp will lift it to ~1.27f (exceeding nominal 1.0f)
+        // Feed 1.5f (already over nominal full scale); the stage must not clamp it.
         for (i in 0 until frames * 2) {
-            block.samples[i] = 0.9f
+            block.samples[i] = 1.5f
         }
         block.reset(frames)
 
@@ -407,16 +405,17 @@ class FloatDspChainTest {
         chain.configure(sampleRate, 2)
 
         chain.spatial.enabled = false
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        chain.equalizer.setTuning(enabled = true, EqCurve(gains, qs, preampDb = 3.0f), balance = 0f)
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        gains[2] = 3.0f
+        chain.equalizer.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         chain.transition.open()
         chain.flush()
 
         val frames = 512
         val block = AudioBlock(channelCount = 2, capacityFrames = frames)
+        // A source already over full scale; the active equaliser passes it to the chain limiter.
         for (f in 0 until frames) {
-            val s = 0.9f * sin(2.0 * PI * 100.0 * f / sampleRate).toFloat()
+            val s = 1.5f * sin(2.0 * PI * 100.0 * f / sampleRate).toFloat()
             block.samples[f * 2] = s
             block.samples[f * 2 + 1] = s
         }
@@ -468,10 +467,9 @@ class FloatDspChainTest {
         chain.configure(sampleRate, 2)
         chain.spatial.enabled = false
         chain.transition.open()
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
-        gains[0] = 6f
-        chain.equalizer.setTuning(enabled = true, EqCurve(gains, qs, preampDb = -3f), balance = 0f)
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
+        gains[2] = 6f
+        chain.equalizer.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         chain.flush()
 
         val frames = 1024
@@ -516,10 +514,9 @@ class FloatDspChainTest {
         chain.configure(sampleRate, 2)
 
         chain.spatial.enabled = true
-        val gains = FloatArray(EqLayout.SLOTS)
-        val qs = FloatArray(EqLayout.SLOTS) { 0.707f }
+        val gains = MutableList(EqGrid15.BANDS) { 0f }
         gains[2] = 4.0f
-        chain.equalizer.setTuning(enabled = true, EqCurve(gains, qs, 0f), balance = 0f)
+        chain.equalizer.setTuning(enabled = true, EqGrid15.curve(gains), balance = 0f)
         chain.transition.setCutoffs(lowPassHz = 8000f, highPassHz = 100f)
 
         val blockSize = 512

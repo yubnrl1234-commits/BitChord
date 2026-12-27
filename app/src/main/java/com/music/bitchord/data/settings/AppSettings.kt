@@ -23,9 +23,12 @@ import com.music.bitchord.data.proxy.ProxyRouter
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.playback.AutoMixVisualFeed
+import com.music.bitchord.playback.EqBand
+import com.music.bitchord.playback.EqBandType
 import com.music.bitchord.playback.EqGrid15
-import com.music.bitchord.playback.EqLayout
 import com.music.bitchord.playback.EqualizerPreset
+import com.music.bitchord.playback.ParametricEq
+import com.music.bitchord.playback.TonePad
 import com.music.bitchord.playback.dsp.AnalogWarmthSettings
 import com.music.bitchord.playback.dsp.ConvolverSettings
 import com.music.bitchord.playback.dsp.CrossfeedPreset
@@ -575,17 +578,14 @@ object AppSettings {
     /** Left/right trim, -1 hard left to +1 hard right. Applies to both tabs. */
     val equalizerBalance = MutableStateFlow(0f)
 
-    /** The manual tab's seven gains, in decibels, low to high. */
-    val equalizerBands = MutableStateFlow(EqualizerPreset.FLAT.bands)
+    /** Fifteen-band graphic gains on [EqGrid15], low to high. The only EQ band store. */
+    val equalizerBands = MutableStateFlow(List(EqGrid15.BANDS) { 0f })
 
-    /** Fifteen-band graphic gains on [EqGrid15], low to high. */
-    val equalizer15Bands = MutableStateFlow(List(EqGrid15.BANDS) { 0f })
+    /** True when free parametric bands from Advanced mode replace the fixed grid. */
+    val equalizerAdvancedActive = MutableStateFlow(false)
 
-    /** True when the 15-band curve is the active user-EQ curve. */
-    val equalizer15Active = MutableStateFlow(false)
-
-    /** Which EQ view the screen shows: false = simple (default), true = 15-band. */
-    val equalizer15View = MutableStateFlow(false)
+    /** Free parametric bands (up to 15) saved from Advanced mode. */
+    val equalizerAdvancedBands = MutableStateFlow<List<EqBand>>(emptyList())
 
     /**
      * Which preset the bands currently are, or [EqualizerPreset.CUSTOM].
@@ -1481,25 +1481,24 @@ object AppSettings {
         }.getOrDefault(EqualizerMode.DYNAMIC)
         equalizerToneX.value = runCatching { prefs.getInt(KEY_EQ_TONE_X, 0) }
             .getOrDefault(0)
-            .coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
+            .coerceIn(-TonePad.STEPS, TonePad.STEPS)
         equalizerToneY.value = runCatching { prefs.getInt(KEY_EQ_TONE_Y, 0) }
             .getOrDefault(0)
-            .coerceIn(-EqLayout.TONE_STEPS, EqLayout.TONE_STEPS)
+            .coerceIn(-TonePad.STEPS, TonePad.STEPS)
         equalizerFocused.value = runCatching { prefs.getBoolean(KEY_EQ_FOCUSED, false) }.getOrDefault(false)
         equalizerBalance.value = runCatching { prefs.getFloat(KEY_EQ_BALANCE, 0f) }
             .getOrDefault(0f)
             .takeIf { it.isFinite() }
             ?.coerceIn(-1f, 1f)
             ?: 0f
-        equalizerBands.value = runCatching { readEqualizerBands() }.getOrElse { error ->
-            recordEqMigrationFailure("eq_legacy_bands", error)
-            EqualizerPreset.FLAT.bands
-        }
-        equalizerPreset.value = EqualizerPreset.matching(equalizerBands.value)
-        equalizer15Bands.value = runCatching {
-            loadEqualizer15Bands(
-                mode = equalizerMode.value,
-                legacyBands = equalizerBands.value,
+        val legacyCsv = runCatching { prefs.getString(KEY_EQ_BANDS, null) }.getOrNull()
+        val storedCsv = runCatching { prefs.getString(KEY_EQ_15_BANDS, null) }.getOrNull()
+        val storedAdvanced = runCatching { prefs.getString(KEY_EQ_ADVANCED_BANDS, null) }.getOrNull()
+        equalizerBands.value = runCatching {
+            loadOrMigrateEqualizer(
+                stored15 = storedCsv,
+                legacyCsv = legacyCsv,
+                legacyMode = equalizerMode.value,
                 toneX = equalizerToneX.value,
                 toneY = equalizerToneY.value,
                 focused = equalizerFocused.value,
@@ -1508,16 +1507,35 @@ object AppSettings {
             recordEqMigrationFailure("eq_15_migration", error)
             List(EqGrid15.BANDS) { 0f }
         }
-        equalizer15Active.value = runCatching { prefs.getBoolean(KEY_EQ_15_ACTIVE, false) }
+        equalizerPreset.value = EqualizerPreset.matching(equalizerBands.value)
+        equalizerAdvancedActive.value = runCatching { prefs.getBoolean(KEY_EQ_ADVANCED_ACTIVE, false) }
             .getOrElse { error ->
-                recordEqMigrationFailure("eq_15_state", error)
+                recordEqMigrationFailure("eq_advanced_state", error)
                 false
             }
-        equalizer15View.value = runCatching { prefs.getBoolean(KEY_EQ_15_VIEW, false) }
+        val parsedAdvanced = runCatching { parseAdvancedBands(storedAdvanced) }
             .getOrElse { error ->
-                recordEqMigrationFailure("eq_15_state", error)
-                false
+                recordEqMigrationFailure("eq_advanced_bands", error)
+                null
             }
+        if (parsedAdvanced == null && !storedAdvanced.isNullOrBlank()) {
+            recordEqMigrationFailure(
+                "eq_advanced_bands",
+                IllegalArgumentException("Saved advanced EQ is corrupt; using the 15-band grid"),
+            )
+        }
+        equalizerAdvancedBands.value = parsedAdvanced ?: emptyList()
+        // One-way, fail-safe migration: on the first launch after the 15-band
+        // update write the new keys and the completion flag. The old keys stay
+        // readable and untouched for one release so a downgrade or a retry works.
+        runCatching {
+            if (!prefs.getBoolean(KEY_EQ_MIGRATION_DONE, false)) {
+                prefs.edit()
+                    .putString(KEY_EQ_15_BANDS, equalizerBands.value.joinToString(","))
+                    .putBoolean(KEY_EQ_MIGRATION_DONE, true)
+                    .apply()
+            }
+        }.onFailure { error -> recordEqMigrationFailure("eq_migration_flag", error) }
         playbackSpeed.value = prefs.getFloat(KEY_SPEED, 1.0f)
         karaokeMix.value = com.music.bitchord.ui.player.KaraokeMix(
             vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0.2f).coerceIn(0f, 1f),
@@ -2074,28 +2092,29 @@ object AppSettings {
 
     fun setEqualizerMode(value: EqualizerMode) {
         equalizerMode.value = value
-        equalizer15Active.value = false
-        prefs.edit().putString(KEY_EQ_MODE, value.name).putBoolean(KEY_EQ_15_ACTIVE, false).apply()
+        // Dynamic drives the tone macro; free Advanced bands belong to Manual.
+        val clearAdvanced = value == EqualizerMode.DYNAMIC && equalizerAdvancedActive.value
+        if (clearAdvanced) equalizerAdvancedActive.value = false
+        prefs.edit().putString(KEY_EQ_MODE, value.name).apply {
+            if (clearAdvanced) putBoolean(KEY_EQ_ADVANCED_ACTIVE, false)
+        }.apply()
     }
 
     fun setEqualizerTone(x: Int, y: Int) {
-        val steps = EqLayout.TONE_STEPS
+        val steps = TonePad.STEPS
         val clampedX = x.coerceIn(-steps, steps)
         val clampedY = y.coerceIn(-steps, steps)
         equalizerToneX.value = clampedX
         equalizerToneY.value = clampedY
-        equalizer15Active.value = false
         prefs.edit()
             .putInt(KEY_EQ_TONE_X, clampedX)
             .putInt(KEY_EQ_TONE_Y, clampedY)
-            .putBoolean(KEY_EQ_15_ACTIVE, false)
             .apply()
     }
 
     fun setEqualizerFocused(value: Boolean) {
         equalizerFocused.value = value
-        equalizer15Active.value = false
-        prefs.edit().putBoolean(KEY_EQ_FOCUSED, value).putBoolean(KEY_EQ_15_ACTIVE, false).apply()
+        prefs.edit().putBoolean(KEY_EQ_FOCUSED, value).apply()
     }
 
     fun setEqualizerBalance(value: Float) {
@@ -2105,23 +2124,20 @@ object AppSettings {
     }
 
     /**
-     * Writes the manual tab's seven gains, and renames the preset row to suit.
-     *
-     * Stored as text rather than seven keys of their own so that a backup
-     * carries them: [exportPrefs] copies the preference file as it stands, and
-     * one string is one thing to keep in step rather than seven.
+     * Writes the fifteen graphic gains on [EqGrid15], and renames the preset
+     * row to suit. Only the new key is written; the old seven-slot CSV
+     * ([KEY_EQ_BANDS]) is read for migration but never written again.
      */
     fun setEqualizerBands(values: List<Float>) {
-        val clamped = List(EqLayout.MANUAL_COUNT) {
-            values.getOrElse(it) { 0f }.coerceIn(-EqLayout.MANUAL_RANGE_DB, EqLayout.MANUAL_RANGE_DB)
-        }
+        val clamped = EqGrid15.sanitizeGains(values)
         equalizerBands.value = clamped
         equalizerPreset.value = EqualizerPreset.matching(clamped)
-        equalizer15Active.value = false
-        prefs.edit()
-            .putString(KEY_EQ_BANDS, clamped.joinToString(","))
-            .putBoolean(KEY_EQ_15_ACTIVE, false)
-            .apply()
+        // A grid or preset edit is the active curve again, so leave Advanced.
+        val clearAdvanced = equalizerAdvancedActive.value
+        if (clearAdvanced) equalizerAdvancedActive.value = false
+        prefs.edit().putString(KEY_EQ_15_BANDS, clamped.joinToString(",")).apply {
+            if (clearAdvanced) putBoolean(KEY_EQ_ADVANCED_ACTIVE, false)
+        }.apply()
     }
 
     /** Applies a preset's curve. [EqualizerPreset.CUSTOM] carries none, so it does nothing. */
@@ -2130,68 +2146,54 @@ object AppSettings {
         setEqualizerBands(preset.bands)
     }
 
-    private fun readEqualizerBands(): List<Float> =
-        parseEqualizerBands(runCatching { prefs.getString(KEY_EQ_BANDS, null) }.getOrNull())
-
-    /**
-     * Parses the saved CSV of legacy fixed-slot EQ gains into
-     * [EqLayout.MANUAL_COUNT] values. Missing, empty, malformed, non-finite
-     * ("NaN", "Infinity") or out-of-range entries become 0 dB / the clamp —
-     * this never throws and never shifts a malformed token into another
-     * band's slot.
-     */
-    internal fun parseEqualizerBands(stored: String?): List<Float> {
-        val tokens = stored?.split(",").orEmpty()
-        return List(EqLayout.MANUAL_COUNT) { index ->
-            val value = tokens.getOrNull(index)?.trim()?.toFloatOrNull()
-            if (value != null && value.isFinite()) {
-                value.coerceIn(-EqLayout.MANUAL_RANGE_DB, EqLayout.MANUAL_RANGE_DB)
-            } else {
-                0f
-            }
-        }
-    }
-
-    // ---- 15-band graphic EQ -------------------------------------------------
-
-    fun setEqualizer15View(view: Boolean) {
-        equalizer15View.value = view
-        prefs.edit().putBoolean(KEY_EQ_15_VIEW, view).apply()
-    }
-
-    fun setEqualizer15Bands(values: List<Float>) {
-        val clamped = List(EqGrid15.BANDS) {
-            val v = values.getOrElse(it) { 0f }
-            if (v.isFinite()) v.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB) else 0f
-        }
-        equalizer15Bands.value = clamped
-        equalizer15Active.value = true
-        prefs.edit()
-            .putString(KEY_EQ_15_BANDS, clamped.joinToString(","))
-            .putBoolean(KEY_EQ_15_ACTIVE, true)
-            .apply()
-    }
-
-    fun setEqualizer15Band(index: Int, value: Float) {
+    fun setEqualizerBand(index: Int, value: Float) {
         if (index !in 0 until EqGrid15.BANDS) return
-        val next = equalizer15Bands.value.toMutableList()
-        next[index] = if (value.isFinite()) value.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB) else 0f
-        setEqualizer15Bands(next)
+        setEqualizerBands(equalizerBands.value.toMutableList().also { it[index] = value })
     }
 
     /** Double-tap reset for one 15-band slider. */
-    fun resetEqualizer15Band(index: Int) = setEqualizer15Band(index, 0f)
+    fun resetEqualizerBand(index: Int) = setEqualizerBand(index, 0f)
 
-    /** Applies a legacy preset mapped onto the 15-band grid. */
-    fun setEqualizer15Preset(preset: EqualizerPreset) {
-        if (preset == EqualizerPreset.CUSTOM) return
-        val bands = try {
-            EqGrid15.migratePreset(preset)
-        } catch (t: Throwable) {
-            recordEqMigrationFailure("eq_15_preset", t)
-            List(EqGrid15.BANDS) { 0f }
+    // ---- Advanced parametric EQ -------------------------------------------
+
+    fun setEqualizerAdvancedActive(value: Boolean) {
+        equalizerAdvancedActive.value = value
+        val editor = prefs.edit().putBoolean(KEY_EQ_ADVANCED_ACTIVE, value)
+        // Advanced edits replace the Manual grid curve, so select Manual.
+        if (value && equalizerMode.value != EqualizerMode.MANUAL) {
+            equalizerMode.value = EqualizerMode.MANUAL
+            editor.putString(KEY_EQ_MODE, EqualizerMode.MANUAL.name)
         }
-        setEqualizer15Bands(bands)
+        editor.apply()
+    }
+
+    /** Saves free parametric bands (up to 15). Empty clears Advanced data. */
+    fun setEqualizerAdvancedBands(bands: List<EqBand>) {
+        val clean = ParametricEq.sanitizeAll(bands)
+        equalizerAdvancedBands.value = clean
+        prefs.edit().putString(KEY_EQ_ADVANCED_BANDS, serializeAdvancedBands(clean)).apply()
+    }
+
+    internal fun serializeAdvancedBands(bands: List<EqBand>): String =
+        bands.joinToString(";") { "${it.type.name},${it.freqHz},${it.gainDb},${it.q}" }
+
+    /** Parses saved Advanced bands; null if absent, empty or malformed. */
+    internal fun parseAdvancedBands(stored: String?): List<EqBand>? {
+        if (stored.isNullOrBlank()) return null
+        val tokens = stored.split(";")
+        if (tokens.isEmpty() || tokens.size > ParametricEq.MAX_EQ_BANDS) return null
+        val out = ArrayList<EqBand>(tokens.size)
+        for (token in tokens) {
+            val parts = token.split(",")
+            if (parts.size != 4) return null
+            val type = runCatching { EqBandType.valueOf(parts[0].trim()) }.getOrNull() ?: return null
+            val freq = parts[1].trim().toFloatOrNull() ?: return null
+            val gain = parts[2].trim().toFloatOrNull() ?: return null
+            val q = parts[3].trim().toFloatOrNull() ?: return null
+            if (!freq.isFinite() || !gain.isFinite() || !q.isFinite()) return null
+            out.add(ParametricEq.sanitize(EqBand(type, freq, gain, q)))
+        }
+        return out
     }
 
     /** Raw stored 15-band CSV, or null if absent/corrupt/wrong length. */
@@ -2208,32 +2210,55 @@ object AppSettings {
         return out
     }
 
-    private fun loadEqualizer15Bands(
-        mode: EqualizerMode,
-        legacyBands: List<Float>,
+    /**
+     * Reads the legacy seven-slot CSV. Missing, empty, malformed, non-finite
+     * ("NaN", "Infinity") or out-of-range entries become 0 dB / the clamp —
+     * this never throws and never shifts a malformed token into another slot.
+     * Used only for migration.
+     */
+    internal fun parseLegacyEqualizerBands(stored: String?): List<Float> {
+        val tokens = stored?.split(",").orEmpty()
+        return List(EqGrid15.LEGACY_CENTRES_HZ.size) { index ->
+            val value = tokens.getOrNull(index)?.trim()?.toFloatOrNull()
+            if (value != null && value.isFinite()) {
+                value.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB)
+            } else {
+                0f
+            }
+        }
+    }
+
+    /**
+     * The one-way migration entry point: a valid saved 15-band CSV wins;
+     * otherwise convert the legacy settings (or default to flat) and stay safe.
+     */
+    internal fun loadOrMigrateEqualizer(
+        stored15: String?,
+        legacyCsv: String?,
+        legacyMode: EqualizerMode,
         toneX: Int,
         toneY: Int,
         focused: Boolean,
     ): List<Float> {
-        val stored = runCatching { prefs.getString(KEY_EQ_15_BANDS, null) }.getOrNull()
-        val parsed = parseEqualizer15Bands(stored)
+        val parsed = parseEqualizer15Bands(stored15)
         if (parsed != null) return parsed
-        if (!stored.isNullOrBlank()) {
+        if (!stored15.isNullOrBlank()) {
             recordEqMigrationFailure(
                 "eq_15_bands",
                 IllegalArgumentException("Saved 15-band EQ is corrupt; migrated legacy settings"),
             )
         }
+        val legacy = parseLegacyEqualizerBands(legacyCsv)
         return migrateLegacyTo15(
-            mode = mode,
-            legacyBands = legacyBands,
+            mode = legacyMode,
+            legacyBands = legacy,
             toneX = toneX,
             toneY = toneY,
             focused = focused,
         )
     }
 
-    /** Fail-safe migration of legacy seven sliders or tone pad to the 15-band grid. */
+    /** Fail-safe migration of the legacy seven sliders or tone pad to the 15-band grid. */
     internal fun migrateLegacyTo15(
         mode: EqualizerMode,
         legacyBands: List<Float>,
@@ -3399,8 +3424,9 @@ object AppSettings {
     private const val KEY_EQ_BALANCE = "equalizer_balance"
     private const val KEY_EQ_BANDS = "equalizer_bands"
     private const val KEY_EQ_15_BANDS = "equalizer_bands_15"
-    private const val KEY_EQ_15_ACTIVE = "equalizer_15_active"
-    private const val KEY_EQ_15_VIEW = "equalizer_15_view"
+    private const val KEY_EQ_ADVANCED_ACTIVE = "equalizer_advanced_active"
+    private const val KEY_EQ_ADVANCED_BANDS = "equalizer_advanced_bands"
+    private const val KEY_EQ_MIGRATION_DONE = "equalizer_migration_v2_done"
     private const val KEY_SPEED = "playback_speed"
     private const val KEY_KARAOKE_LEVEL = "karaoke_vocal_level"
     private const val KEY_KARAOKE_DRUMS = "karaoke_drums_level"

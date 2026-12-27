@@ -104,7 +104,7 @@ import com.music.bitchord.ui.components.SearchField
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
 import com.music.bitchord.ui.icons.SfIcons
-import com.music.bitchord.ui.screens.BandSliders
+import com.music.bitchord.ui.screens.Grid15Sliders
 import com.music.bitchord.ui.screens.ChoiceRow
 import com.music.bitchord.ui.screens.DestructiveRow
 import com.music.bitchord.ui.screens.GROUP_INSET
@@ -338,6 +338,7 @@ private fun OutputCard(
 ) {
     var showPicker by rememberSaveable { mutableStateOf(false) }
     val device = state.engine.activeDevice
+    val isCar = device?.category?.isCar == true
     val (tunedName, tunedHint) = tunedSummary(state.engine.autoEqMatch)
 
     SettingsGroup(header = stringResource(R.string.sound_output_title)) {
@@ -349,21 +350,33 @@ private fun OutputCard(
         RowDivider()
         SettingsRow(
             icon = SfIcons.AutoAwesome,
-            title = stringResource(R.string.sound_tuned_for_headphone),
+            title = stringResource(
+                if (isCar) R.string.sound_tuned_for_car else R.string.sound_tuned_for_headphone,
+            ),
             subtitleContent = {
                 Text(
                     text = tunedName,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
-                Text(
-                    text = tunedHint,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (tunedHint.isNotBlank()) {
+                    Text(
+                        text = tunedHint,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (isCar) {
+                    Text(
+                        text = stringResource(R.string.sound_car_controls_tip),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             },
-            value = stringResource(R.string.sound_change),
-            onClick = if (device != null) {
+            // Cars have no measured AutoEQ profile to pick.
+            value = if (isCar) null else stringResource(R.string.sound_change),
+            onClick = if (device != null && !isCar) {
                 {
                     onIntent(SoundIntent.RefreshProfiles)
                     showPicker = true
@@ -380,7 +393,7 @@ private fun OutputCard(
         }
     }
 
-    if (showPicker) {
+    if (showPicker && !isCar) {
         AutoEqPickerDialog(
             state = state,
             onIntent = onIntent,
@@ -391,6 +404,9 @@ private fun OutputCard(
 
 @Composable
 private fun tunedSummary(match: AutoEqMatchState?): Pair<String, String> {
+    if (match?.noMeasuredProfile == true) {
+        return stringResource(R.string.sound_no_measured_profile_car) to ""
+    }
     if (match != null && match.applied && !match.profileName.isNullOrBlank()) {
         val name = match.profileName.orEmpty()
         val hint = if (match.manual) {
@@ -434,6 +450,9 @@ private fun OutputChipsRow(state: SoundUiState) {
             .padding(horizontal = ROW_INSET, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (state.engine.activeDevice?.category?.isCar == true) {
+            StatusChip(stringResource(R.string.sound_chip_car))
+        }
         StatusChip(formatChip)
         StatusChip(bitPerfectChip)
         StatusChip(spatialChip)
@@ -847,10 +866,10 @@ private fun EqualizerSection(
                     )
                 }
                 SettingsGroup(
-                    header = stringResource(R.string.equalizer_bands),
-                    footer = stringResource(R.string.equalizer_bands_footer),
+                    header = stringResource(R.string.equalizer_15_header),
+                    footer = stringResource(R.string.equalizer_15_footer),
                 ) {
-                    BandSliders(
+                    Grid15Sliders(
                         bands = c.equalizerBands,
                         onChange = { onIntent(SoundIntent.SetEqualizerBands(it)) },
                         enabled = enabled,
@@ -1525,6 +1544,8 @@ private fun crossfeedPresetLabel(preset: CrossfeedPreset): String = stringResour
 private fun deviceCategoryLabel(category: DeviceCategory): String = stringResource(
     when (category) {
         DeviceCategory.BLUETOOTH -> R.string.sound_device_bluetooth
+        DeviceCategory.CAR_BLUETOOTH -> R.string.sound_device_car_bluetooth
+        DeviceCategory.CAR_PROJECTION -> R.string.sound_device_car_projection
         DeviceCategory.USB -> R.string.sound_device_usb
         DeviceCategory.WIRED -> R.string.sound_device_wired
         DeviceCategory.BUILTIN_SPEAKER -> R.string.sound_device_speaker

@@ -50,6 +50,15 @@ interface EnginePreferenceStore {
     }
     /** True once the listener has switched song adaptation themselves. */
     fun songAdaptationExplicitlySet(): Boolean = false
+    /** Stored per-device effect profile text, or null when this device has none. */
+    fun deviceEffectProfile(deviceKey: String): String? = null
+    fun setDeviceEffectProfile(deviceKey: String, profile: String) {}
+    /** Effect settings as they were before a car profile overrode them. */
+    fun globalEffectProfile(): String? = null
+    fun setGlobalEffectProfile(profile: String) {}
+    /** True while the saved global effect values belong to the active car profile. */
+    fun carEffectsActive(): Boolean = false
+    fun setCarEffectsActive(active: Boolean) {}
 }
 
 class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
@@ -121,4 +130,25 @@ class SharedPrefsEngineStore(context: Context) : EnginePreferenceStore {
 
     override fun songAdaptationExplicitlySet(): Boolean =
         runCatching { prefs.contains("song_adaptation_enabled") }.getOrDefault(false)
+
+    override fun deviceEffectProfile(deviceKey: String): String? =
+        runCatching { prefs.getString("device_effects_$deviceKey", null) }.getOrNull()
+
+    override fun setDeviceEffectProfile(deviceKey: String, profile: String) {
+        runCatching { prefs.edit().putString("device_effects_$deviceKey", profile).apply() }
+    }
+
+    override fun globalEffectProfile(): String? =
+        runCatching { prefs.getString("device_effects_global", null) }.getOrNull()
+
+    override fun setGlobalEffectProfile(profile: String) {
+        runCatching { prefs.edit().putString("device_effects_global", profile).apply() }
+    }
+
+    override fun carEffectsActive(): Boolean =
+        runCatching { prefs.getBoolean("device_effects_car_active", false) }.getOrDefault(false)
+
+    override fun setCarEffectsActive(active: Boolean) {
+        runCatching { prefs.edit().putBoolean("device_effects_car_active", active).apply() }
+    }
 }

@@ -41,35 +41,47 @@ class ParametricEqCoreTest {
     }
 
     @Test
-    fun `legacy curves keep their exact slot shapes and half-makeup pre-amp`() {
-        val bands = List(EqLayout.MANUAL_COUNT) { 0f }.toMutableList()
-        bands[3] = EqLayout.MANUAL_RANGE_DB
-        val curve = manualCurve(bands)
-        // Slot 3 is a 1 kHz bell with Q = MANUAL_Q, exactly as before.
-        assertEquals(EqBandType.PEAK.ordinal, curve.bandTypes[3])
-        assertEquals(EqLayout.MANUAL_BANDS_HZ[3], curve.bandFreqsHz[3], 0f)
-        assertEquals(EqLayout.MANUAL_Q, curve.bandQs[3], 0f)
-        assertEquals(EqLayout.MANUAL_RANGE_DB, curve.bandGainsDb[3], 0f)
-        // Existing users must keep the half-boost make-up they heard before.
-        assertEquals(-EqLayout.MANUAL_RANGE_DB / 2f, curve.preampDb, 0.02f)
+    fun `curve supports peak low shelf and high shelf bands`() {
+        val bands = listOf(
+            EqBand(EqBandType.LOW_SHELF, 100f, 4f, 0.7f),
+            EqBand(EqBandType.PEAK, 1_000f, -3f, 2f),
+            EqBand(EqBandType.HIGH_SHELF, 8_000f, 2f, 0.7f),
+        )
+        val curve = EqCurve.ofBands(bands)
+        assertEquals(3, curve.bandCount)
+        assertEquals(EqBandType.LOW_SHELF.ordinal, curve.bandTypes[0])
+        assertEquals(EqBandType.PEAK.ordinal, curve.bandTypes[1])
+        assertEquals(EqBandType.HIGH_SHELF.ordinal, curve.bandTypes[2])
+        assertEquals(100f, curve.bandFreqsHz[0], 0f)
+        assertEquals(-3f, curve.bandGainsDb[1], 0f)
+        assertEquals(2f, curve.bandQs[1], 0f)
+        assertEquals(ParametricEq.autoPreampDb(bands), curve.preampDb, 1e-4f)
+        assertFalse(curve.preampDb > 0f)
     }
 
     @Test
-    fun `legacy tone curve maps shelves and bells at the original frequencies`() {
-        val curve = toneCurve(x = 3, y = -2, focused = true)
-        val low = EqBandType.entries[curve.bandTypes[EqLayout.TONE_LOW]]
-        val mid = EqBandType.entries[curve.bandTypes[EqLayout.TONE_MID]]
-        val high = EqBandType.entries[curve.bandTypes[EqLayout.TONE_HIGH]]
-        assertEquals(EqBandType.LOW_SHELF, low)
-        assertEquals(EqBandType.PEAK, mid)
-        assertEquals(EqBandType.HIGH_SHELF, high)
-        assertEquals(250f, curve.bandFreqsHz[EqLayout.TONE_LOW], 0f)
-        assertEquals(1_000f, curve.bandFreqsHz[EqLayout.TONE_MID], 0f)
-        assertEquals(4_000f, curve.bandFreqsHz[EqLayout.TONE_HIGH], 0f)
-        assertEquals(0.9f, curve.bandQs[EqLayout.TONE_LOW], 0f)
-        assertEquals(2.2f, curve.bandQs[EqLayout.TONE_MID], 0f)
-        assertFalse(curve.preampDb > 0f)
-        assertTrue(abs(curve.bandGainsDb[EqLayout.TONE_MID]) > 0f)
+    fun `grid curve uses the standard layout and full auto pre-amp`() {
+        val gains = List(15) { i -> if (i == 8) 6f else 0f }
+        val curve = EqGrid15.curve(gains)
+        assertEquals(15, curve.bandCount)
+        for (i in 0 until 15) {
+            assertEquals(EqBandType.PEAK.ordinal, curve.bandTypes[i])
+            assertEquals(EqGrid15.CENTERS_HZ[i], curve.bandFreqsHz[i], 0f)
+            assertEquals(EqGrid15.Q, curve.bandQs[i], 0f)
+        }
+        assertEquals(-6f, curve.preampDb, 0.05f)
+        assertTrue(abs(ParametricEq.responseDb(curve.bands(), 1_000f) + curve.preampDb) < 0.05f)
     }
 
+    @Test
+    fun `tone macro is a fifteen band 15-grid curve of peaks`() {
+        val curve = TonePad.curve(x = 3, y = -2, focused = true)
+        assertEquals(15, curve.bandCount)
+        for (i in 0 until curve.bandCount) {
+            assertEquals(EqBandType.PEAK.ordinal, curve.bandTypes[i])
+            assertEquals(EqGrid15.CENTERS_HZ[i], curve.bandFreqsHz[i], 0f)
+        }
+        assertFalse(curve.preampDb > 0f)
+        assertTrue(curve.bandGainsDb.any { abs(it) > 0.5f })
+    }
 }

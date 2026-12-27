@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.sound
 
 import com.music.bitchord.data.settings.EqualizerMode
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.playback.dsp.AnalogWarmthSettings
 import com.music.bitchord.playback.dsp.ConvolverSettings
@@ -70,7 +71,7 @@ data class SoundControls(
     val equalizerToneY: Int = 0,
     val equalizerFocused: Boolean = false,
     val equalizerBalance: Float = 0f,
-    val equalizerBands: List<Float> = EqualizerPreset.FLAT.bands,
+    val equalizerBands: List<Float> = List(EqGrid15.BANDS) { 0f },
     val equalizerPreset: EqualizerPreset = EqualizerPreset.FLAT,
 )
 
@@ -280,7 +281,10 @@ fun bypassModeFor(engine: AudioEngineState, dsp: DspStatus): SoundBypassMode? = 
 
 /** True when the output device is Bluetooth and the runtime permission is missing. */
 fun needsBluetoothPermissionCard(engine: AudioEngineState, permissionGranted: Boolean): Boolean =
-    !permissionGranted && engine.activeDevice?.category == DeviceCategory.BLUETOOTH
+    !permissionGranted && when (engine.activeDevice?.category) {
+        DeviceCategory.BLUETOOTH, DeviceCategory.CAR_BLUETOOTH -> true
+        else -> false
+    }
 
 /** User intents; the UI only sends these and renders state. */
 sealed interface SoundIntent {

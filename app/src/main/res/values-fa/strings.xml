@@ -402,8 +402,6 @@
     <string name="equalizer_broad_footer">برای صدای گرم‌تر به چپ و برای صدای شفاف‌تر به راست بکشید؛ به پایین فرکانس‌های میانی را کاهش می‌دهد و به بالا آن‌ها را برجسته‌تر می‌کند. حالت گسترده بخش‌های وسیعی از طیف را هم‌زمان تغییر می‌دهد.</string>
     <string name="equalizer_focused_footer">برای صدای گرم‌تر به چپ و برای صدای شفاف‌تر به راست بکشید؛ به پایین فرکانس‌های میانی را کاهش می‌دهد و به بالا آن‌ها را برجسته‌تر می‌کند. حالت متمرکز روی بازه‌های باریک‌تر عمل می‌کند و تغییر کمتری در اطراف نقطه ایجاد می‌کند.</string>
     <string name="equalizer_preset">پیش‌تنظیم</string>
-    <string name="equalizer_bands">باندها</string>
-    <string name="equalizer_bands_footer">تغییر دادن یک باند از پیش‌تنظیم خارج می‌شود و منحنی متعلق به خودتان می‌شود.</string>
     <string name="equalizer_reset">بازنشانی همهٔ باندها</string>
     <string name="equalizer_balance">توازن (Balance)</string>
     <string name="equalizer_balance_left">چپ</string>
@@ -1834,12 +1832,8 @@
     <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
     <string name="equalizer_15_header">15-band graphic EQ</string>
     <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
-    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
     <string name="equalizer_combined">Combined EQ</string>
     <string name="equalizer_combined_curve">Combined response with layer overlays</string>
     <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
     <string name="equalizer_preamp">Auto pre-amp %1$.1f dB</string>
-    <string name="equalizer_view">Equalizer view</string>
-    <string name="equalizer_view_15">15-band</string>
-    <string name="equalizer_view_simple">Simple</string>
 </resources>

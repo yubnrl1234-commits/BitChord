@@ -239,6 +239,20 @@ object AudioRouting {
         return formFromName(name) ?: formFromClass(info) ?: Form.UNKNOWN
     }
 
+    /**
+     * True when [info] is a Bluetooth media sink whose class of device is
+     * AUDIO_VIDEO_CAR_AUDIO. Fail-safe: a missing BLUETOOTH_CONNECT permission
+     * or any platform error returns false, so the device keeps its previous
+     * category.
+     */
+    fun isCarAudioSink(info: AudioDeviceInfo): Boolean {
+        return try {
+            kindOf(info.type) == Kind.BLUETOOTH && formFromClass(info) == Form.CAR
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @Suppress("DEPRECATION", "MissingPermission")
     private fun formFromClass(info: AudioDeviceInfo): Form? {
         if (Build.VERSION.SDK_INT < 28) return null

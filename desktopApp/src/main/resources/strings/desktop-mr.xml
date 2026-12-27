@@ -95,4 +95,6 @@
     <string name="remove_custom_title_logo">Remove custom title logo</string>
     <string name="full_screen_detail_cover">Full-screen album/playlist cover</string>
     <string name="full_screen_detail_cover_subtitle">Runs album and playlist covers to the edges of the page instead of a framed sleeve</string>
+    <string name="gestures">Gestures</string>
+    <string name="head_gestures">Head gestures</string>
 </resources>

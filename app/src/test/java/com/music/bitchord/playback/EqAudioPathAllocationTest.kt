@@ -21,7 +21,7 @@ class EqAudioPathAllocationTest {
             ),
             user = UserEqLayer(
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = listOf(4f, 2f, 0f, 1f, 0f, -1f, 2f),
+                grid15BandsDb = listOf(4f, 2f, 0f, 1f, 0f, -1f, 2f, 0f, 1f, 0f, 2f, 0f, -1f, 0f, 1f),
                 enabled = true,
             ),
             song = SongAdaptationLayer(enabled = true, offsetsDb = List(10) { 1f }),

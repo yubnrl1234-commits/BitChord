@@ -92,6 +92,11 @@ object AudioEngineBus {
         withController { it.setAutoTarget(target) }
     }
 
+    /** Sound controls changed for the active device; persist them into its profile. */
+    fun onEffectsChanged() {
+        withController { it.onEffectsChanged() }
+    }
+
     fun setAutoEqCompare(active: Boolean) {
         withController { it.setAutoEqCompare(active) }
     }

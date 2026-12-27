@@ -393,7 +393,7 @@
     <string name="smart_version_alignment">Smart audio alignment</string>
     <string name="smart_version_alignment_subtitle">Analyze audio waveforms to match the exact corresponding playback moment</string>
     <string name="equalizer">Equalizer</string>
-    <string name="equalizer_subtitle">Tone, seven bands and balance</string>
+    <string name="equalizer_subtitle">Tone, 15 bands and balance</string>
     <string name="equalizer_footer">Shapes the sound inside BitChord, before it reaches the system.</string>
     <string name="equalizer_dynamic">Dynamic</string>
     <string name="equalizer_manual">Manual</string>
@@ -405,17 +405,20 @@
     <string name="equalizer_broad_footer">Drag left for a warmer sound and right for a brighter one; down scoops the middle, up brings it forward. Broad moves wide stretches of the spectrum at once.</string>
     <string name="equalizer_focused_footer">Drag left for a warmer sound and right for a brighter one; down scoops the middle, up brings it forward. Focused works on narrower stretches, so it changes less around what it moves.</string>
     <string name="equalizer_preset">Preset</string>
-    <string name="equalizer_bands">Bands</string>
-    <string name="equalizer_view">Equalizer view</string>
-    <string name="equalizer_view_simple">Simple</string>
-    <string name="equalizer_view_15">15-band</string>
     <string name="equalizer_15_header">15-band graphic EQ</string>
     <string name="equalizer_15_footer">±12 dB per band. Drag a slider to adjust it; double-tap a slider to reset just that band.</string>
     <string name="equalizer_15_curve">15-band response preview</string>
     <string name="equalizer_15_reset_band">Reset %1$s Hz band</string>
     <string name="equalizer_15_band">%1$s Hz band, %2$s dB. Double-tap to reset.</string>
-    <string name="equalizer_15_slider_hint">Swipe sideways to see all 15 bands.</string>
-    <string name="equalizer_bands_footer">Moving a band leaves the preset behind and the curve becomes your own.</string>
+    <string name="equalizer_mode" translatable="false">Mode</string>
+    <string name="equalizer_mode_dynamic_footer" translatable="false">Dynamic: the tone pad drives the 15 bands as a smooth tilt and contour. Your slider values and preset are kept.</string>
+    <string name="equalizer_mode_manual_footer" translatable="false">Manual: the preset and 15-band sliders drive the 15 bands. The tone pad keeps its position and never overwrites them.</string>
+    <string name="equalizer_advanced" translatable="false">Advanced parametric EQ</string>
+    <string name="equalizer_advanced_subtitle" translatable="false">Edit frequency, gain and Q for all 15 bands</string>
+    <string name="equalizer_advanced_value" translatable="false">%1$s Hz · %2$s dB · Q %3$s</string>
+    <string name="equalizer_advanced_band_frequency" translatable="false">Band %1$d frequency %2$s Hz</string>
+    <string name="equalizer_advanced_band_gain" translatable="false">Band %1$d gain %2$s dB</string>
+    <string name="equalizer_advanced_band_q" translatable="false">Band %1$d Q %2$s</string>
     <string name="equalizer_reset">Reset all bands</string>
     <string name="equalizer_combined">Combined EQ</string>
     <string name="equalizer_combined_footer">All four layers are summed into one curve. Every layer has its own switch.</string>
@@ -1310,6 +1313,12 @@
     <string name="sound_no_correction" translatable="false">No correction</string>
     <string name="sound_no_correction_hint" translatable="false">AutoEQ correction is turned off for this device.</string>
     <string name="sound_no_autoeq_match" translatable="false">No AutoEQ match for this device</string>
+    <string name="sound_tuned_for_car" translatable="false">Tuned for this car</string>
+    <string name="sound_no_measured_profile_car" translatable="false">No measured profile for cars - using flat, learning from your adjustments</string>
+    <string name="sound_car_controls_tip" translatable="false">Set your car\'s own bass/treble/surround controls to flat first.</string>
+    <string name="sound_chip_car" translatable="false">Car</string>
+    <string name="sound_device_car_bluetooth" translatable="false">Bluetooth car</string>
+    <string name="sound_device_car_projection" translatable="false">Android Auto</string>
     <string name="sound_no_autoeq_hint" translatable="false">Pick a profile to tune this headphone.</string>
     <string name="sound_profile_picked_manually" translatable="false">Picked by you</string>
     <string name="sound_match_confidence" translatable="false">Match confidence: %1$d%%</string>

@@ -32,7 +32,7 @@ data class AutoEqParseResult(
     val unsupportedFilters: List<String>,
     /** Lines that looked like filters but were missing required fields. */
     val malformedLines: List<String>,
-    /** Filters beyond the ten-band limit, with what was kept and why. */
+    /** Filters beyond the fifteen-band limit, with what was kept and why. */
     val droppedFilters: List<DroppedAutoEqFilter>,
 )
 

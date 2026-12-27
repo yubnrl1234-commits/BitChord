@@ -19,6 +19,8 @@ data class AutoEqMatchState(
     val manual: Boolean = false,
     /** True when a profile is currently applied as the device baseline. */
     val applied: Boolean = false,
+    /** True for car outputs: no measured profile exists, so the baseline is flat. */
+    val noMeasuredProfile: Boolean = false,
 )
 
 /** Smoothed live tonal vector and whether a usable measurement exists. */
@@ -80,6 +82,8 @@ data class AudioEngineState(
     val autoRangeDb: Float = AutoEqTuning.DEFAULT_RANGE_DB,
     /** Selected target for the live song layer. */
     val autoTarget: AutoEqTarget = AutoEqTarget.NEUTRAL,
+    /** Target family for the active output category (headphones, speaker, car). */
+    val autoCategory: AutoEqCategory = AutoEqCategory.HEADPHONES,
     /** Observable "why is nothing changing?" state for live Auto-EQ. */
     val autoEqActivity: AutoEqActivity = AutoEqActivity(),
     val learnedTasteEnabled: Boolean = true,

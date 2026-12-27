@@ -91,6 +91,13 @@ import com.music.bitchord.playback.dsp.DspStatusBus
 import com.music.bitchord.playback.engine.ActiveDeviceTracker
 import com.music.bitchord.playback.engine.AudioEngineController
 import com.music.bitchord.playback.engine.AutoEqCatalog
+import com.music.bitchord.playback.engine.CarDecision
+import com.music.bitchord.playback.engine.CarDetection
+import com.music.bitchord.playback.engine.CarProjectionProbe
+import com.music.bitchord.playback.engine.CarSignals
+import com.music.bitchord.playback.audio.CarDiagnosticsInfo
+import com.music.bitchord.playback.engine.DeviceCategory
+import com.music.bitchord.playback.engine.DeviceEffectProfile
 import com.music.bitchord.playback.engine.DeviceIdentityFactory
 import com.music.bitchord.playback.engine.DeviceTasteRepository
 import com.music.bitchord.playback.engine.EngineRuntimeProbes
@@ -896,7 +903,13 @@ class PlaybackService : MediaLibraryService() {
             scope = scope,
             onError = { error -> com.music.bitchord.crash.CrashReporter.nonFatal("device_identity", error) },
         ) {
-            resolveActiveOutputDevice()?.let { DeviceIdentityFactory.fromAudioDeviceInfo(it) }
+            resolveActiveOutputDevice()?.let { info ->
+                val signals = carProjectionProbe.signals()
+                val decision = DeviceIdentityFactory.detectForAudioDeviceInfo(info, signals)
+                val identity = DeviceIdentityFactory.fromAudioDeviceInfo(info, signals)
+                AudioDiagnostics.carInfo = buildCarDiagnostics(info, signals, decision)
+                identity
+            }
         }
     }
     private val karaokeMasks by lazy { KaraokeMasks(this) }
@@ -2445,6 +2458,7 @@ class PlaybackService : MediaLibraryService() {
             android.content.IntentFilter(CAR_CONNECTION_UPDATED),
             androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
         )
+        runCatching { carProjectionProbe.start() }
         androidx.core.content.ContextCompat.registerReceiver(
             this,
             volumeChangeReceiver,
@@ -2906,6 +2920,8 @@ class PlaybackService : MediaLibraryService() {
      */
     @Volatile private var inCar = false
 
+    private val carProjectionProbe by lazy { CarProjectionProbe(this) }
+
     private val carConnectionReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = refreshCarConnection()
     }
@@ -2931,12 +2947,20 @@ class PlaybackService : MediaLibraryService() {
 
     private fun refreshCarConnection() {
         scope.launch(Dispatchers.IO) {
-            val connected = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_AUTOMOTIVE) ||
-                runCatching {
-                    contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
-                        ?.use { it.moveToFirst() && it.getInt(0) != CAR_CONNECTION_NONE }
-                }.getOrNull() == true
+            val automotive = runCatching {
+                packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_AUTOMOTIVE)
+            }.getOrDefault(false)
+            // The same provider CarConnection reads, used as a fallback when the
+            // androidx.car.app library cannot be observed. Every failure is a null state.
+            val rawState = runCatching {
+                contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getInt(0) else null }
+            }.getOrNull()
+            runCatching { carProjectionProbe.updateProviderState(rawState) }
+            val connected = automotive || (rawState != null && rawState != CAR_CONNECTION_NONE)
             withContext(Dispatchers.Main) {
+                // CarConnection changes can change the output category, so re-resolve the device.
+                runCatching { engineDeviceTracker.requestRefresh() }
                 if (connected == inCar) return@withContext
                 inCar = connected
                 // The car's buttons, and the plain artist line in place of lyrics; see updateLyricSubtitle.
@@ -2944,6 +2968,32 @@ class PlaybackService : MediaLibraryService() {
                 updateLyricSubtitle()
             }
         }
+    }
+
+    /** Raw platform values for the Audio diagnostics screen; never throws. */
+    private fun buildCarDiagnostics(
+        info: android.media.AudioDeviceInfo,
+        signals: CarSignals,
+        decision: CarDecision,
+    ): CarDiagnosticsInfo {
+        val type = runCatching { info.type }.getOrDefault(0)
+        val productName = runCatching { info.productName?.toString().orEmpty() }.getOrDefault("")
+        val reason = buildString {
+            append(decision.reason)
+            append(" source=").append(signals.source)
+            if (signals.error != null) append(" error=").append(signals.error)
+            if (decision.uncertain) append(" uncertain")
+        }
+        return CarDiagnosticsInfo(
+            outputDeviceType = type,
+            outputDeviceTypeName = CarProjectionProbe.deviceTypeName(type),
+            productName = productName,
+            carConnectionState = runCatching { carProjectionProbe.connectionStateLabel() }.getOrDefault("unavailable"),
+            uiModeCar = signals.uiModeCar,
+            automotive = signals.automotive,
+            detectionCategory = decision.category.name,
+            detectionReason = reason,
+        )
     }
 
     /**
@@ -9123,8 +9173,8 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.equalizerFocused,
                 AppSettings.equalizerBalance,
                 AppSettings.equalizerBands,
-                AppSettings.equalizer15Bands,
-                AppSettings.equalizer15Active,
+                AppSettings.equalizerAdvancedActive,
+                AppSettings.equalizerAdvancedBands,
             ) { }.collect { applyEqualizer() }
         }
         scope.launch {
@@ -9194,35 +9244,31 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun applyEqualizer() {
         val enabled = AppSettings.equalizerEnabled.value
-        // Presets, the tone pad and sliders edit only the user layer. The
-        // engine composes it with headphone correction, live song adaptation
-        // and learned taste, and pushes the one composed curve to both players.
-        val use15 = AppSettings.equalizer15Active.value
+        // Presets, the tone pad and the 15-band sliders edit only the user
+        // layer. The engine composes it with headphone correction, live song
+        // adaptation and learned taste, and pushes the one composed curve to
+        // both players. Dynamic and Manual are macros over the same 15 bands.
         val layer = com.music.bitchord.playback.UserEqLayer(
             presetId = AppSettings.equalizerPreset.value.name,
-            mode = if (use15) {
-                com.music.bitchord.playback.UserEqMode.MANUAL
-            } else {
-                when (AppSettings.equalizerMode.value) {
-                    EqualizerMode.DYNAMIC -> com.music.bitchord.playback.UserEqMode.DYNAMIC
-                    EqualizerMode.MANUAL -> com.music.bitchord.playback.UserEqMode.MANUAL
-                }
+            mode = when (AppSettings.equalizerMode.value) {
+                EqualizerMode.DYNAMIC -> com.music.bitchord.playback.UserEqMode.DYNAMIC
+                EqualizerMode.MANUAL -> com.music.bitchord.playback.UserEqMode.MANUAL
             },
             toneX = AppSettings.equalizerToneX.value,
             toneY = AppSettings.equalizerToneY.value,
             focused = AppSettings.equalizerFocused.value,
-            bandGainsDb = AppSettings.equalizerBands.value,
-            grid15BandsDb = if (use15) AppSettings.equalizer15Bands.value else emptyList(),
+            grid15BandsDb = AppSettings.equalizerBands.value,
+            advancedBands = if (AppSettings.equalizerAdvancedActive.value) {
+                AppSettings.equalizerAdvancedBands.value
+            } else {
+                emptyList()
+            },
             enabled = enabled,
         )
         val balance = AppSettings.equalizerBalance.value
         withEngine { it.setUserEqLayer(layer, balance) }
-        if (enabled && (use15 || AppSettings.equalizerMode.value == EqualizerMode.MANUAL)) {
-            withEngine {
-                it.onManualEqChanged(
-                    if (use15) AppSettings.equalizer15Bands.value else AppSettings.equalizerBands.value,
-                )
-            }
+        if (enabled && AppSettings.equalizerMode.value == EqualizerMode.MANUAL) {
+            withEngine { it.onManualEqChanged(AppSettings.equalizerBands.value) }
         }
     }
 
@@ -9280,6 +9326,20 @@ class PlaybackService : MediaLibraryService() {
 
                 override fun vocalProbabilityFor(mediaId: String): Float? =
                     trackAnalyzer.analysisFor(mediaId).vocalProbability.takeIf { it > 0.0 }?.toFloat()
+            },
+            currentEffects = {
+                DeviceEffectProfile(
+                    spatialAudio = AppSettings.spatialAudio.value,
+                    crossfeedEnabled = AppSettings.crossfeedEnabled.value,
+                    crossfeedPreset = AppSettings.crossfeedPreset.value,
+                    convolverEnabled = AppSettings.convolverEnabled.value,
+                )
+            },
+            applyEffects = { profile ->
+                AppSettings.setSpatialAudio(profile.spatialAudio)
+                AppSettings.setCrossfeedEnabled(profile.crossfeedEnabled)
+                AppSettings.setCrossfeedPreset(profile.crossfeedPreset)
+                AppSettings.setConvolverEnabled(profile.convolverEnabled)
             },
         )
         controller.attachTimedTuningApplier { enabled, curve, balance, glideMs ->
@@ -9948,6 +10008,7 @@ class PlaybackService : MediaLibraryService() {
 
 
     override fun onDestroy() {
+        runCatching { carProjectionProbe.stop() }
         runCatching { unregisterReceiver(carConnectionReceiver) }
         runCatching { unregisterReceiver(volumeChangeReceiver) }
         crossfade?.cancelAutoMixVisual()

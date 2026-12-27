@@ -12,11 +12,9 @@ import com.music.bitchord.playback.engine.StyleMatch
 import com.music.bitchord.playback.engine.StyleResolver
 import com.music.bitchord.playback.EqComposer
 import com.music.bitchord.playback.EqCurve
-import com.music.bitchord.playback.EqLayout
 import com.music.bitchord.playback.EqState
 import com.music.bitchord.playback.HeadphoneCorrectionLayer
 import com.music.bitchord.playback.LearnedTasteLayer
-import com.music.bitchord.playback.ParametricEq
 import com.music.bitchord.playback.SongAdaptationLayer
 import com.music.bitchord.playback.UserEqLayer
 import com.music.bitchord.playback.UserEqMode
@@ -65,6 +63,10 @@ class AudioEngineController(
     /** Receives non-fatal failures of optional engine features (never throws into the controller). */
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
     val trackContext: TrackContextProvider = TrackContextProvider.NONE,
+    /** Snapshot of the current effect settings (widener, crossfeed, room, Auto-EQ settings). */
+    private val currentEffects: () -> DeviceEffectProfile = { DeviceEffectProfile() },
+    /** Applies the non-Auto-EQ effect settings (widener, crossfeed, room) through AppSettings. */
+    private val applyEffects: (DeviceEffectProfile) -> Unit = {},
 ) {
     private val _state = MutableStateFlow(AudioEngineState())
     val state: StateFlow<AudioEngineState> = _state.asStateFlow()
@@ -78,6 +80,11 @@ class AudioEngineController(
     private var lastManualLearnerTarget: FloatArray? = null
 
     private var tuningApplier: ((Boolean, EqCurve, Float, Int) -> Unit)? = null
+
+    /** Sound controls as they were before the first device profile was applied. */
+    private var globalDefaultEffects: DeviceEffectProfile? = null
+    private var lastSavedEffects: DeviceEffectProfile? = null
+    private var lastSavedEffectsKey: String? = null
 
     private var started = false
     private var deviceInitialized = false
@@ -162,9 +169,20 @@ class AudioEngineController(
     /** True when the live layer should run: Auto-EQ on and song layer on. */
     private fun adaptationEnabled(): Boolean = prefs.autoEqEnabled() && prefs.songAdaptationEnabled()
 
+    /** Target family for the active output category; headphones until a device is known. */
+    private fun activeAutoCategory(): AutoEqCategory {
+        val category = activeIdentity?.category ?: return AutoEqCategory.HEADPHONES
+        return try {
+            AutoEqTargets.categoryFor(category)
+        } catch (t: Throwable) {
+            report("autoeq", t)
+            AutoEqCategory.HEADPHONES
+        }
+    }
+
     private fun syncPolicyConfig() {
         val target = prefs.autoTarget()
-        val curve = AutoEqTargets.targetDb(target, currentStyle.style, currentStyle.confidence)
+        val curve = AutoEqTargets.targetDb(activeAutoCategory(), target, currentStyle.style, currentStyle.confidence)
         curve.copyInto(lastPolicyTargetScratch)
         policy.setTargetCurve(curve)
         policy.setRangeDb(prefs.autoRangeDb())
@@ -212,6 +230,7 @@ class AudioEngineController(
         tickerJob?.cancel()
         catalogJob?.cancel()
         glideJob?.cancel()
+        saveActiveDeviceEffects()
         persistTasteNow()
         tasteRepository?.close()
         started = false
@@ -223,8 +242,15 @@ class AudioEngineController(
     fun onActiveDeviceChanged(identity: DeviceIdentity?) {
         if (deviceInitialized && identity == activeIdentity) return
         persistTasteNow()
+        val leavingCar = activeIdentity?.category?.isCar == true
+        loadGlobalDefaultsIfNeeded()
+        // Save what the previous device was using before this device gets a chance to change it.
+        if (deviceInitialized) saveActiveDeviceEffects()
         deviceInitialized = true
         activeIdentity = identity
+        lastSavedEffects = null
+        lastSavedEffectsKey = null
+        applyDeviceEffects(identity, leavingCar)
         tonalAnalyzer.reset()
         lastTonalVector.fill(0f)
         tonalAvailable = false
@@ -288,21 +314,142 @@ class AudioEngineController(
         }
     }
 
-    // ---- User EQ -----------------------------------------------------------
+    // ---- Per-device effect profiles ---------------------------------------
+
+    private fun snapshotEffects(): DeviceEffectProfile = try {
+        DeviceEffectProfiles.sanitize(
+            currentEffects().copy(
+                autoEqEnabled = prefs.autoEqEnabled(),
+                autoStrengthPercent = prefs.autoStrength(),
+                autoRangeDb = prefs.autoRangeDb(),
+            ),
+        )
+    } catch (t: Throwable) {
+        report("device_effects", t)
+        DeviceEffectProfile()
+    }
+
+    /** Called by the sound controls when widener/crossfeed/room changes while a device is active. */
+    fun onEffectsChanged() {
+        saveActiveDeviceEffects()
+    }
 
     /**
-     * Legacy entry point: updates only the user layer with an already-built
-     * curve, leaving headphone correction, song adaptation and learned taste
-     * untouched. Both players are fed only through the composed result.
+     * Loads the pre-car global snapshot when the previous session ended inside
+     * a car, or takes a fresh snapshot outside a car. Persisting both the
+     * snapshot and the flag keeps a car profile from becoming the global
+     * default after the app is closed while the car is still connected.
      */
-    fun setUserEq(enabled: Boolean, curve: EqCurve, balance: Float) {
-        eqState = eqState.copy(
-            user = eqState.user.copy(enabled = enabled, curveOverride = curve),
-            balance = balance.coerceIn(-1f, 1f),
-        )
-        recomputeTuning()
-        publishState()
+    private fun loadGlobalDefaultsIfNeeded() {
+        if (globalDefaultEffects != null) return
+        val carOverride = try {
+            prefs.carEffectsActive()
+        } catch (t: Throwable) {
+            report("device_effects", t)
+            false
+        }
+        var stored: DeviceEffectProfile? = null
+        if (carOverride) {
+            val raw = try {
+                prefs.globalEffectProfile()
+            } catch (t: Throwable) {
+                report("device_effects", t)
+                null
+            }
+            stored = DeviceEffectProfiles.parse(raw)
+            if (!raw.isNullOrBlank() && stored == null) {
+                report("device_effects", IllegalArgumentException("Saved global effect profile is corrupt"))
+            }
+        }
+        globalDefaultEffects = stored ?: snapshotEffects()
     }
+
+    /** Records whether the stored global effect values are a car override, keeping the snapshot. */
+    private fun markCarEffectsActive(active: Boolean) {
+        try {
+            if (active) {
+                val snapshot = globalDefaultEffects ?: snapshotEffects().also { globalDefaultEffects = it }
+                prefs.setGlobalEffectProfile(DeviceEffectProfiles.serialize(snapshot))
+            }
+            prefs.setCarEffectsActive(active)
+        } catch (t: Throwable) {
+            report("device_effects", t)
+        }
+    }
+
+    /** Persists the active device's current effects into that device's own profile. */
+    private fun saveActiveDeviceEffects() {
+        val key = activeIdentity?.deviceKey ?: return
+        val profile = snapshotEffects()
+        if (lastSavedEffectsKey == key && lastSavedEffects == profile) return
+        try {
+            prefs.setDeviceEffectProfile(key, DeviceEffectProfiles.serialize(profile))
+            lastSavedEffectsKey = key
+            lastSavedEffects = profile
+        } catch (t: Throwable) {
+            report("device_effects", t)
+        }
+    }
+
+    /**
+     * Restores the new device's saved effect profile. A car with no profile
+     * yet gets the conservative car defaults; a non-car device with no
+     * profile keeps the current settings unless we are leaving a car, in
+     * which case the pre-car global snapshot is restored. A device supplying
+     * one only changes the runtime values; global defaults are kept in
+     * [globalDefaultEffects], never overwritten by car defaults.
+     */
+    private fun applyDeviceEffects(identity: DeviceIdentity?, leavingCar: Boolean) {
+        if (identity == null) return
+        val raw = try {
+            prefs.deviceEffectProfile(identity.deviceKey)
+        } catch (t: Throwable) {
+            report("device_effects", t)
+            null
+        }
+        val saved = DeviceEffectProfiles.parse(raw)
+        val carOverride = try {
+            prefs.carEffectsActive()
+        } catch (t: Throwable) {
+            report("device_effects", t)
+            false
+        }
+        val effective = when {
+            saved != null -> saved
+            identity.category.isCar -> DeviceEffectProfiles.carDefaults()
+            leavingCar || carOverride -> globalDefaultEffects
+            else -> null
+        } ?: return
+        if (identity.category.isCar) markCarEffectsActive(true)
+        try {
+            prefs.setAutoEqEnabled(effective.autoEqEnabled)
+            prefs.setAutoStrength(effective.autoStrengthPercent)
+            prefs.setAutoRangeDb(effective.autoRangeDb)
+        } catch (t: Throwable) {
+            report("device_effects", t)
+        }
+        try {
+            applyEffects(effective)
+        } catch (t: Throwable) {
+            report("device_effects", t)
+        }
+        if (!identity.category.isCar) markCarEffectsActive(false)
+        // Persist a car's defaults immediately so its profile exists even if the
+        // app closes before the next tick. A restored profile is written back
+        // clamped; global settings restored for an unseen non-car device are not
+        // stored as that device's own profile.
+        if (saved != null || identity.category.isCar) {
+            try {
+                prefs.setDeviceEffectProfile(identity.deviceKey, DeviceEffectProfiles.serialize(effective))
+                lastSavedEffectsKey = identity.deviceKey
+                lastSavedEffects = effective
+            } catch (t: Throwable) {
+                report("device_effects", t)
+            }
+        }
+    }
+
+    // ---- User EQ -----------------------------------------------------------
 
     /**
      * Updates only the user layer from the preset/tone/slider controls. The
@@ -330,20 +477,11 @@ class AudioEngineController(
         lastManualBands = bandsDb.toList()
         userEqTouchedThisTrack = true
         eqState = eqState.copy(
-            user = if (bandsDb.size >= EqGrid15.BANDS) {
-                eqState.user.copy(
-                    mode = UserEqMode.MANUAL,
-                    grid15BandsDb = bandsDb.take(EqGrid15.BANDS),
-                    curveOverride = null,
-                )
-            } else {
-                eqState.user.copy(
-                    mode = UserEqMode.MANUAL,
-                    bandGainsDb = bandsDb.toList(),
-                    grid15BandsDb = emptyList(),
-                    curveOverride = null,
-                )
-            },
+            user = eqState.user.copy(
+                mode = UserEqMode.MANUAL,
+                grid15BandsDb = EqGrid15.sanitizeGains(bandsDb),
+                advancedBands = emptyList(),
+            ),
         )
         val feedback = EqComposer.manualUserFeedbackOctaveDb(eqState, bandsDb)
         lastManualLearnerTarget = feedback.copyOf()
@@ -503,6 +641,7 @@ class AudioEngineController(
                 syncPolicyConfig()
             }
         }
+        saveActiveDeviceEffects()
         recomputeTuning()
         publishState()
     }
@@ -523,6 +662,7 @@ class AudioEngineController(
         val clamped = percent.coerceIn(0f, 100f)
         prefs.setAutoStrength(clamped)
         policy.setIntensityPercent(clamped)
+        saveActiveDeviceEffects()
         recomputeTuning()
         publishState()
     }
@@ -535,6 +675,7 @@ class AudioEngineController(
         if (glideJob?.isActive != true) {
             policy.currentOffsets().copyInto(appliedAutoOffsets)
         }
+        saveActiveDeviceEffects()
         recomputeTuning()
         publishState()
     }
@@ -580,7 +721,10 @@ class AudioEngineController(
     }
 
     fun pickAutoEqProfile(profileId: String?) {
-        val key = activeIdentity?.deviceKey ?: return
+        val identity = activeIdentity ?: return
+        // Cars have no measured AutoEQ profile: the baseline stays flat.
+        if (identity.category.isCar) return
+        val key = identity.deviceKey
         prefs.setManualProfile(key, profileId)
         policy.reset()
         glideJob?.cancel()
@@ -692,6 +836,7 @@ class AudioEngineController(
 
     private fun tick() {
         refreshRuntime()
+        saveActiveDeviceEffects()
         if (!adaptationEnabled()) {
             if (audioFlowing) {
                 audioFlowing = false
@@ -908,6 +1053,12 @@ class AudioEngineController(
             autoMatch = AutoEqMatchState()
             return
         }
+        if (identity.category.isCar) {
+            baselineProfile = null
+            baselineBands = emptyList()
+            autoMatch = AutoEqMatchState(noMeasuredProfile = true)
+            return
+        }
         val manualId = prefs.manualProfileFor(identity.deviceKey)
         if (manualId == NO_CORRECTION_PROFILE) {
             baselineProfile = null
@@ -987,6 +1138,7 @@ class AudioEngineController(
             autoStrengthPercent = prefs.autoStrength(),
             autoRangeDb = prefs.autoRangeDb(),
             autoTarget = prefs.autoTarget(),
+            autoCategory = activeAutoCategory(),
             autoEqActivity = buildActivity(),
             learnedTasteEnabled = prefs.learnedTasteEnabled(),
             autoEqBaselineBands = if (prefs.autoEqEnabled() && autoMatch.applied) baselineBands else emptyList(),
@@ -998,7 +1150,8 @@ class AudioEngineController(
     private fun buildActivity(): AutoEqActivity {
         val targetChoice = prefs.autoTarget()
         val style = currentStyle
-        val targetDb = AutoEqTargets.targetDb(targetChoice, style.style, style.confidence)
+        val category = activeAutoCategory()
+        val targetDb = AutoEqTargets.targetDb(category, targetChoice, style.style, style.confidence)
         val raw = if (tonalAnalyzer.available) policy.rawOffsets() else FloatArray(BANDS)
         val finals = policy.currentOffsets()
         val pending = policy.pendingWindows()
@@ -1030,6 +1183,7 @@ class AudioEngineController(
             style = if (style.confidence >= AutoEqTuning.MIN_STYLE_CONFIDENCE) style.style else AutoEqStyle.NEUTRAL,
             styleConfidence = style.confidence,
             targetChoice = targetChoice,
+            category = category,
             intensityPercent = prefs.autoStrength(),
             rangeDb = prefs.autoRangeDb(),
             compareActive = compareActive,
@@ -1070,36 +1224,6 @@ class AudioEngineController(
                 report("taste_learner", t)
             }
         }
-    }
-
-    private fun manualBandsToOctaveOffsets(values: List<Float>): FloatArray {
-        val freqs = EqLayout.MANUAL_BANDS_HZ
-        val out = FloatArray(BANDS)
-        for (i in 0 until BANDS) {
-            val f = ParametricEq.OCTAVE_CENTERS_HZ[i]
-            val v = when {
-                f <= freqs[0] -> values.getOrElse(0) { 0f }
-                f >= freqs[freqs.lastIndex] -> values.getOrElse(freqs.lastIndex) { 0f }
-                else -> {
-                    var lower = 0
-                    for (j in 0 until freqs.size - 1) {
-                        if (f >= freqs[j] && f <= freqs[j + 1]) {
-                            lower = j
-                            break
-                        }
-                    }
-                    val logF = ln(f.toDouble())
-                    val log0 = ln(freqs[lower].toDouble())
-                    val log1 = ln(freqs[lower + 1].toDouble())
-                    val t = ((logF - log0) / (log1 - log0)).toFloat().coerceIn(0f, 1f)
-                    val a = values.getOrElse(lower) { 0f }
-                    val b = values.getOrElse(lower + 1) { 0f }
-                    a + (b - a) * t
-                }
-            }
-            out[i] = v.coerceIn(-MAX_CORRECTION_DB, MAX_CORRECTION_DB)
-        }
-        return out
     }
 
     companion object {

@@ -13,7 +13,7 @@ enum class EqLayer(val key: String) {
     LEARNED("learned"),
 }
 
-/** Which edit surface the user layer is showing. */
+/** Which macro the user layer is driven by. Both act on the 15-band grid. */
 enum class UserEqMode { DYNAMIC, MANUAL }
 
 /**
@@ -28,10 +28,14 @@ data class HeadphoneCorrectionLayer(
 )
 
 /**
- * Layer 2: the user's own EQ. Presets, the tone pad and the seven sliders edit
- * only this layer. [curveOverride] exists for callers that already built a
- * legacy [EqCurve] (for example a restored backup); normal edits use [mode],
- * [toneX]/[toneY]/[focused] and [bandGainsDb].
+ * Layer 2: the user's own EQ on the single 15-band model.
+ *
+ * [grid15BandsDb] holds the fifteen graphic gains. [advancedBands], when not
+ * empty, replaces the fixed grid with free parametric bands (Advanced mode).
+ * [toneX]/[toneY]/[focused] drive the Dynamic macro: the tone pad computes a
+ * separate smooth tilt/contour offset curve across the fifteen bands and never
+ * writes into [grid15BandsDb], so presets and sliders keep their values when
+ * the puck moves.
  */
 data class UserEqLayer(
     val presetId: String = EqualizerPreset.FLAT.name,
@@ -39,15 +43,13 @@ data class UserEqLayer(
     val toneX: Int = 0,
     val toneY: Int = 0,
     val focused: Boolean = false,
-    val bandGainsDb: List<Float> = List(EqLayout.MANUAL_COUNT) { 0f },
-    /** Fifteen-band graphic gains. Non-empty means this layer uses [EqGrid15]. */
-    val grid15BandsDb: List<Float> = emptyList(),
+    val grid15BandsDb: List<Float> = List(EqGrid15.BANDS) { 0f },
+    val advancedBands: List<EqBand> = emptyList(),
     val enabled: Boolean = false,
-    val curveOverride: EqCurve? = null,
 )
 
 /**
- * Layer 3: live per-song adaptation offsets on the ten octave centres. These
+ * Layer 3: live per-song adaptation offsets on the fifteen-band grid. These
  * are never written back into the user layer or a saved preset.
  */
 data class SongAdaptationLayer(
@@ -107,6 +109,8 @@ data class EffectiveEq(
     val appliedDb: List<Float> = emptyList(),
     val headphoneDb: List<Float> = emptyList(),
     val userDb: List<Float> = emptyList(),
+    /** The tone macro's own 15-band contribution, separate from user slider gains. */
+    val toneDb: List<Float> = emptyList(),
     val songDb: List<Float> = emptyList(),
     val learnedDb: List<Float> = emptyList(),
     val headphoneEnabled: Boolean = false,
@@ -124,23 +128,23 @@ data class EffectiveEq(
     val curve: EqCurve = EqCurve.FLAT,
     /** True when the engine should run this curve (balance alone does not count). */
     val enabled: Boolean = false,
-    /** True when only the user layer is active, so the legacy curve is kept exactly. */
-    val legacyOnly: Boolean = false,
     val state: EqState = EqState(),
 )
 
 /**
- * Pure composition of the four layers.
+ * Pure composition of the four layers on the single 15-band model.
  *
  * Decibel responses add exactly across cascaded filters, so the combined curve
  * is the sum of the layer curves. The auto pre-amp is the negative of the
- * largest positive gain of the total response, which keeps every combination
- * at or below unity. When all layers except the legacy user layer are off or
- * empty, the legacy [EqCurve] (including its historic half-makeup pre-amp) is
- * returned unchanged so existing saved settings sound identical after upgrade.
+ * largest positive gain of the total summed response, which keeps every
+ * combination at or below unity. The user layer is either the tone macro
+ * (Dynamic), the fifteen graphic gains (Manual) or the free parametric bands
+ * of Advanced mode; presets and sliders are one list of gains on [EqGrid15].
  *
  * The cascade supports [ParametricEq.MAX_EQ_BANDS] sections. If enabled layers
- * together need more, nearby bands are merged greedily until the list fits.\n * Live song adaptation and learned taste are 15 dB offsets on [EqGrid15], added\n * to the user layer's gains, so they add no sections of their own.
+ * together need more, nearby bands are merged greedily until the list fits.
+ * Live song adaptation and learned taste are offsets on [EqGrid15], added to
+ * the user layer's gains in graphic mode, so they add no sections of their own.
  * The approximation reports its band counts and maximum response error against
  * [APPROXIMATION_ERROR_BOUND_DB]; bands are never dropped silently. Bands whose
  * gain is below 0.01 dB are omitted because they are neutral by definition.
@@ -168,15 +172,21 @@ object EqComposer {
     private const val FLAT_BAND_DB = 0.01f
     private const val OCTAVE_Q = 1.0f
 
-    /** The user layer's legacy curve, exactly as the old fixed-slot EQ built it. */
-    fun userCurve(layer: UserEqLayer): EqCurve {
-        layer.curveOverride?.let { return it }
-        if (layer.grid15BandsDb.size >= EqGrid15.BANDS) return EqGrid15.curve(layer.grid15BandsDb)
-        return when (layer.mode) {
-            UserEqMode.MANUAL -> manualCurve(layer.bandGainsDb)
-            UserEqMode.DYNAMIC -> toneCurve(layer.toneX, layer.toneY, layer.focused)
+    /** The user layer's bands on the single model: tone macro, grid or Advanced bands. */
+    fun userBands(layer: UserEqLayer): List<EqBand> {
+        if (layer.advancedBands.isNotEmpty()) return ParametricEq.sanitizeAll(layer.advancedBands)
+        if (layer.mode == UserEqMode.DYNAMIC) {
+            return EqGrid15.bands(TonePad.gains(layer.toneX, layer.toneY, layer.focused))
         }
+        return EqGrid15.bands(layer.grid15BandsDb)
     }
+
+    /** The user layer's curve on the single 15-band model. */
+    fun userCurve(layer: UserEqLayer): EqCurve = EqCurve.ofBands(userBands(layer))
+
+    /** The tone macro as its own fifteen gains, whether or not Dynamic is driving. */
+    fun toneGains(layer: UserEqLayer): List<Float> =
+        EqGrid15.sanitizeGains(TonePad.gains(layer.toneX, layer.toneY, layer.focused))
 
     /** Offsets as fifteen values on [EqGrid15]; legacy 10-value inputs interpolate. */
     fun offsets15(offsets: List<Float>): FloatArray {
@@ -193,31 +203,22 @@ object EqComposer {
         return EqGrid15.bands(values.toList())
     }
 
-    private fun userGridGains(user: UserEqLayer, userCurve: EqCurve): FloatArray {
-        if (!user.enabled) return FloatArray(EqGrid15.BANDS)
-        if (user.grid15BandsDb.size >= EqGrid15.BANDS) {
-            return FloatArray(EqGrid15.BANDS) {
-                user.grid15BandsDb[it].coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB)
-            }
-        }
-        return EqGrid15.fitResponse(userCurve.bands()).toFloatArray()
-    }
-
     fun compose(state: EqState): EffectiveEq {
         val headphoneBands = sanitizeNonFlat(state.headphone.bands)
-        val userCurve = userCurve(state.user)
-        val userGridGains = userGridGains(state.user, userCurve)
-        val userCurveBands = sanitizeNonFlat(userCurve.bands())
+        val userLayerBands = sanitizeNonFlat(userBands(state.user))
+        val toneGains = toneGains(state.user)
+        val toneBands = sanitizeNonFlat(EqGrid15.bands(toneGains))
         val songValues = offsets15(state.song.offsetsDb)
         val learnedValues = offsets15(state.learned.offsetsDb)
         val songGridBands = EqGrid15.bands(songValues.toList())
         val learnedGridBands = EqGrid15.bands(learnedValues.toList())
 
-        val layerResponses = listOf(headphoneBands, userCurveBands, songGridBands, learnedGridBands).map { bands ->
+        val layerResponses = listOf(headphoneBands, userLayerBands, songGridBands, learnedGridBands).map { bands ->
             List(GRID_POINTS) { i -> ParametricEq.responseDb(bands, GRID_HZ[i]) }
         }
         val headphoneDb = layerResponses[0]
         val userDb = layerResponses[1]
+        val toneDb = List(GRID_POINTS) { i -> ParametricEq.responseDb(toneBands, GRID_HZ[i]) }
         val songDb = layerResponses[2]
         val learnedDb = layerResponses[3]
 
@@ -226,7 +227,8 @@ object EqComposer {
             songValues.indices.any { abs(songValues[it]) >= FLAT_BAND_DB }
         val learnedOn = state.learned.enabled &&
             learnedValues.indices.any { abs(learnedValues[it]) >= FLAT_BAND_DB }
-        val legacyOnly = state.user.enabled && !headphoneOn && !songOn && !learnedOn
+        val userOn = state.user.enabled
+        val userFlat = userLayerBands.isEmpty() && !userOn
 
         val layers = listOf(
             EqLayerInfo(
@@ -239,7 +241,7 @@ object EqComposer {
             EqLayerInfo(
                 EqLayer.USER,
                 "User EQ",
-                "Presets, tone pad and band sliders. Only this layer is edited by those controls.",
+                "Presets, tone pad and 15-band sliders. Only this layer is edited by those controls.",
                 state.user.enabled,
                 userDb,
             ),
@@ -259,89 +261,43 @@ object EqComposer {
             ),
         )
 
-        if (legacyOnly) {
-            val legacyAllFlat = abs(userCurve.preampDb) < FLAT_BAND_DB &&
-                (0 until userCurve.bandCount).all { abs(userCurve.bandGainsDb[it]) < FLAT_BAND_DB }
-            if (legacyAllFlat) {
-                val zeros = List(GRID_POINTS) { 0f }
-                return EffectiveEq(
-                    gridHz = GRID_HZ,
-                    combinedDb = zeros,
-                    appliedDb = zeros,
-                    headphoneDb = headphoneDb,
-                    userDb = userDb,
-                    songDb = songDb,
-                    learnedDb = learnedDb,
-                    headphoneEnabled = state.headphone.enabled,
-                    userEnabled = state.user.enabled,
-                    songEnabled = state.song.enabled,
-                    learnedEnabled = state.learned.enabled,
-                    layers = layers,
-                    preampDb = 0f,
-                    bands = emptyList(),
-                    bandCount = 0,
-                    maxBands = ParametricEq.MAX_EQ_BANDS,
-                    approximation = EqApproximationInfo(
-                        happened = false,
-                        originalBandCount = 0,
-                        outputBandCount = 0,
-                    ),
-                    curve = EqCurve.FLAT,
-                    enabled = state.user.enabled,
-                    legacyOnly = true,
-                    state = state,
-                )
-            }
-            val legacyGrid = userDb
-            return EffectiveEq(
-                gridHz = GRID_HZ,
-                combinedDb = legacyGrid,
-                appliedDb = List(GRID_POINTS) { i -> legacyGrid[i] + userCurve.preampDb },
-                headphoneDb = headphoneDb,
-                userDb = userDb,
-                songDb = songDb,
-                learnedDb = learnedDb,
-                headphoneEnabled = state.headphone.enabled,
-                userEnabled = state.user.enabled,
-                songEnabled = state.song.enabled,
-                learnedEnabled = state.learned.enabled,
-                layers = layers,
-                preampDb = userCurve.preampDb,
-                bands = userCurve.bands(),
-                bandCount = userCurve.bandCount,
-                maxBands = ParametricEq.MAX_EQ_BANDS,
-                approximation = EqApproximationInfo(
-                    happened = false,
-                    originalBandCount = userCurve.bandCount,
-                    outputBandCount = userCurve.bandCount,
-                ),
-                curve = userCurve,
-                enabled = true,
-                legacyOnly = true,
-                state = state,
-            )
-        }
-
-        // Live and learned layers are 15 dB offsets added to the user layer's
-        // 15-grid gains; they do not add filters of their own.
-        val combinedGridGains = FloatArray(EqGrid15.BANDS) { i ->
-            var gain = userGridGains[i]
-            if (state.song.enabled) gain += songValues[i]
-            if (state.learned.enabled) gain += learnedValues[i]
-            gain.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB)
-        }
-        val combinedGridBands = sanitizeNonFlat(EqGrid15.bands(combinedGridGains.toList()))
+        val advanced = state.user.advancedBands.isNotEmpty()
         val active = ArrayList<EqBand>()
         if (state.headphone.enabled) active.addAll(headphoneBands)
-        active.addAll(combinedGridBands)
-        val nonUserActive = active.size > combinedGridBands.size ||
-            (combinedGridBands.isNotEmpty() && !state.user.enabled)
+        if (advanced) {
+            if (userOn) active.addAll(userLayerBands)
+            // Song and learned offsets are added as one extra grid only when
+            // Advanced bands are in use; graphic mode folds them into the grid.
+            if (songOn || learnedOn) {
+                val extra = FloatArray(EqGrid15.BANDS) { i ->
+                    var gain = 0f
+                    if (state.song.enabled) gain += songValues[i]
+                    if (state.learned.enabled) gain += learnedValues[i]
+                    gain.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB)
+                }
+                active.addAll(sanitizeNonFlat(EqGrid15.bands(extra.toList())))
+            }
+        } else {
+            val userGridGains = when {
+                state.user.mode == UserEqMode.DYNAMIC -> toneGains
+                else -> EqGrid15.sanitizeGains(state.user.grid15BandsDb)
+            }
+            val combinedGridGains = FloatArray(EqGrid15.BANDS) { i ->
+                var gain = if (userOn) userGridGains[i] else 0f
+                if (state.song.enabled && songOn) gain += songValues[i]
+                if (state.learned.enabled && learnedOn) gain += learnedValues[i]
+                gain.coerceIn(-EqGrid15.RANGE_DB, EqGrid15.RANGE_DB)
+            }
+            if (userOn || songOn || learnedOn) {
+                active.addAll(sanitizeNonFlat(EqGrid15.bands(combinedGridGains.toList())))
+            }
+        }
 
         val target = List(GRID_POINTS) { i ->
             (if (state.headphone.enabled) headphoneDb[i] else 0f) +
-                (if (state.user.enabled) userDb[i] else 0f) +
-                (if (state.song.enabled) songDb[i] else 0f) +
-                (if (state.learned.enabled) learnedDb[i] else 0f)
+                (if (userOn) userDb[i] else 0f) +
+                (if (state.song.enabled && songOn) songDb[i] else 0f) +
+                (if (state.learned.enabled && learnedOn) learnedDb[i] else 0f)
         }
 
         val (finalBands, approximation) = capBands(active, target)
@@ -353,7 +309,7 @@ object EqComposer {
         val preampDb = if (finalBands.isEmpty()) 0f else ParametricEq.autoPreampDb(finalBands)
         val applied = List(GRID_POINTS) { i -> combined[i] + preampDb }
         val curve = if (finalBands.isEmpty()) EqCurve.FLAT else EqCurve.ofBandsWithPreamp(finalBands, preampDb)
-        val engineEnabled = state.user.enabled || nonUserActive
+        val engineEnabled = userOn || headphoneOn || songOn || learnedOn
 
         return EffectiveEq(
             gridHz = GRID_HZ,
@@ -361,6 +317,7 @@ object EqComposer {
             appliedDb = applied,
             headphoneDb = headphoneDb,
             userDb = userDb,
+            toneDb = toneDb,
             songDb = songDb,
             learnedDb = learnedDb,
             headphoneEnabled = state.headphone.enabled,
@@ -375,7 +332,6 @@ object EqComposer {
             approximation = approximation,
             curve = curve,
             enabled = engineEnabled,
-            legacyOnly = false,
             state = state,
         )
     }
@@ -387,26 +343,16 @@ object EqComposer {
      * is not counted again as a learned offset.
      */
     fun manualUserFeedbackOctaveDb(state: EqState, newManualBandsDb: List<Float>): FloatArray {
-        val updatedUser = if (newManualBandsDb.size >= EqGrid15.BANDS) {
-            state.user.copy(
-                mode = UserEqMode.MANUAL,
-                grid15BandsDb = newManualBandsDb.take(EqGrid15.BANDS),
-                curveOverride = null,
-                enabled = true,
-            )
-        } else {
-            state.user.copy(
-                mode = UserEqMode.MANUAL,
-                bandGainsDb = newManualBandsDb.toList(),
-                grid15BandsDb = emptyList(),
-                curveOverride = null,
-                enabled = true,
-            )
-        }
+        val updatedUser = state.user.copy(
+            mode = UserEqMode.MANUAL,
+            grid15BandsDb = EqGrid15.sanitizeGains(newManualBandsDb),
+            advancedBands = emptyList(),
+            enabled = true,
+        )
         val updated = state.copy(user = updatedUser)
         // The user layer's own response; live song adaptation and learned
         // taste are separate offsets and never enter this feedback.
-        val userBands = sanitizeNonFlat(userCurve(updated.user).bands())
+        val userBands = sanitizeNonFlat(userBands(updated.user))
         val centers = ParametricEq.OCTAVE_CENTERS_HZ
         val out = FloatArray(centers.size)
         for (i in centers.indices) {

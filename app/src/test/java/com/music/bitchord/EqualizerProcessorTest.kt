@@ -2,12 +2,14 @@ package com.music.bitchord
 
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqComposer
+import com.music.bitchord.playback.EqGrid15
+import com.music.bitchord.playback.EqState
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.playback.EqualizerProcessor
+import com.music.bitchord.playback.ParametricEq
 import com.music.bitchord.playback.PeakLimiter
-import com.music.bitchord.playback.manualCurve
-import com.music.bitchord.playback.toneCurve
+import com.music.bitchord.playback.TonePad
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -35,9 +37,9 @@ class EqualizerProcessorTest {
 
     @Test
     fun `a band lifts its own centre by the decibels it was given`() {
-        // The five interior bands are bells, and a bell's gain at its centre is
-        // the gain it was set to.
-        for (band in 1 until EqLayout.MANUAL_COUNT - 1) {
+        // All fifteen grid bands are peaking bells, and a bell's gain at its
+        // centre is the gain it was set to.
+        for (band in 0 until EqGrid15.BANDS) {
             val gain = measureBand(band, BOOST_DB)
             assertEquals("band $band at +$BOOST_DB dB", BOOST_DB.toDouble(), gain, TOLERANCE_DB)
         }
@@ -45,55 +47,47 @@ class EqualizerProcessorTest {
 
     @Test
     fun `a band cuts its own centre by the decibels it was given`() {
-        for (band in 1 until EqLayout.MANUAL_COUNT - 1) {
+        for (band in 0 until EqGrid15.BANDS) {
             val gain = measureBand(band, -BOOST_DB)
             assertEquals("band $band at -$BOOST_DB dB", -BOOST_DB.toDouble(), gain, TOLERANCE_DB)
         }
     }
 
-    /**
-     * The two end bands are shelves, not bells — see [com.music.bitchord.playback.FilterKind].
-     * A shelf's labelled frequency is its corner, which is the half-way point of
-     * its travel, so 60 Hz reads +3 dB when the slider says +6 and the full +6
-     * arrives below it.
-     */
+    /** The two end bands are peaking bells at 25 Hz and 16 kHz like the rest of the grid. */
     @Test
-    fun `the end bands are shelves, half way up at their corner and all the way past it`() {
-        val low = EqLayout.MANUAL_BANDS_HZ[0].toDouble()
-        assertEquals("60 Hz corner", BOOST_DB / 2.0, measureBand(0, BOOST_DB, low), TOLERANCE_DB)
-        assertEquals("20 Hz shelf", BOOST_DB.toDouble(), measureBand(0, BOOST_DB, 20.0), TOLERANCE_DB)
-
-        val high = EqLayout.MANUAL_BANDS_HZ.last().toDouble()
-        val top = EqLayout.MANUAL_COUNT - 1
-        assertEquals("14 kHz corner", BOOST_DB / 2.0, measureBand(top, BOOST_DB, high), TOLERANCE_DB)
+    fun `the grid ends are peaks at their centres`() {
+        assertEquals("25 Hz peak", BOOST_DB.toDouble(), measureBand(0, BOOST_DB, 25.0), TOLERANCE_DB)
+        assertEquals("16 kHz peak", BOOST_DB.toDouble(), measureBand(14, BOOST_DB, 16_000.0), TOLERANCE_DB)
     }
 
     /** The pad's horizontal axis: left warm, right bright, by equal amounts. */
     @Test
     fun `the tone pad tilts the spectrum without moving its middle`() {
-        val bright = toneCurve(x = EqLayout.TONE_STEPS, y = 0, focused = false)
-        val corner = EqLayout.TONE_STEPS * EqLayout.TONE_DB_PER_STEP
+        val bright = TonePad.curve(x = TonePad.STEPS, y = 0, focused = false)
+        val corner = TonePad.STEPS * TonePad.DB_PER_STEP
 
         val processor = EqualizerProcessor()
         processor.setTuning(enabled = true, curve = bright, balance = 0f)
         val lowEnd = measure(processor, 60.0) - bright.preampDb
-        val highEnd = measure(processor, 12_000.0) - bright.preampDb
+        val expectedTreble = ParametricEq.responseDb(bright.bands(), 6_000f).toDouble()
+        val highEnd = measure(processor, 6_000.0) - bright.preampDb
 
         assertEquals("bass cut at x=+5", -corner.toDouble(), lowEnd, TILT_TOLERANCE_DB)
-        assertEquals("treble lifted at x=+5", corner.toDouble(), highEnd, TILT_TOLERANCE_DB)
+        assertTrue("the tilt curve should lift 6 kHz by at least 3.5 dB, was $expectedTreble", expectedTreble > 3.5)
+        assertEquals("treble lifted at x=+5", expectedTreble, highEnd, TILT_TOLERANCE_DB)
     }
 
     /** And its vertical one, which only ever touches the middle. */
     @Test
     fun `the tone pad's contour moves the mids and leaves the ends alone`() {
-        val forward = toneCurve(x = 0, y = EqLayout.TONE_STEPS, focused = true)
+        val forward = TonePad.curve(x = 0, y = TonePad.STEPS, focused = true)
         val processor = EqualizerProcessor()
         processor.setTuning(enabled = true, curve = forward, balance = 0f)
 
         val mids = measure(processor, 1_000.0) - forward.preampDb
         val bass = measure(processor, 60.0) - forward.preampDb
 
-        val expected = (EqLayout.TONE_STEPS * EqLayout.TONE_DB_PER_STEP).toDouble()
+        val expected = (TonePad.STEPS * TonePad.DB_PER_STEP).toDouble()
         assertEquals("1 kHz lifted", expected, mids, TOLERANCE_DB)
         assertTrue("60 Hz should be left alone, was $bass dB", abs(bass) < 0.5)
     }
@@ -101,15 +95,15 @@ class EqualizerProcessorTest {
     /** Focused is narrower than Broad, and that is the whole of the difference. */
     @Test
     fun `focused is narrower than broad at the same setting`() {
-        val steps = EqLayout.TONE_STEPS
+        val steps = TonePad.STEPS
+        val broadCurve = TonePad.curve(0, steps, focused = false)
+        val focusedCurve = TonePad.curve(0, steps, focused = true)
         val broad = EqualizerProcessor().also {
-            it.setTuning(true, toneCurve(0, steps, focused = false), 0f)
+            it.setTuning(true, broadCurve, 0f)
         }
         val focused = EqualizerProcessor().also {
-            it.setTuning(true, toneCurve(0, steps, focused = true), 0f)
+            it.setTuning(true, focusedCurve, 0f)
         }
-        val broadCurve = toneCurve(0, steps, focused = false)
-        val focusedCurve = toneCurve(0, steps, focused = true)
 
         // An octave below the 1 kHz centre, where the two skirts are furthest
         // apart: the wide bell is still lifting and the narrow one has let go.
@@ -124,7 +118,7 @@ class EqualizerProcessorTest {
     @Test
     fun `balance silences the side it is pushed away from`() {
         val processor = EqualizerProcessor()
-        processor.setTuning(enabled = true, curve = manualCurve(EqualizerPreset.FLAT.bands), balance = -1f)
+        processor.setTuning(enabled = true, curve = EqGrid15.curve(EqualizerPreset.FLAT.bands), balance = -1f)
         val output = run(processor, stereoTone(1_000.0))
 
         val right = (1 until output.size step 2).maxOf { abs(output[it].toInt()) }
@@ -142,8 +136,8 @@ class EqualizerProcessorTest {
     @Test
     fun `boosting every band at once does not clip`() {
         val processor = EqualizerProcessor()
-        val bands = List(EqLayout.MANUAL_COUNT) { EqLayout.MANUAL_RANGE_DB }
-        processor.setTuning(enabled = true, curve = manualCurve(bands), balance = 0f)
+        val bands = List(EqGrid15.BANDS) { EqGrid15.RANGE_DB }
+        processor.setTuning(enabled = true, curve = EqGrid15.curve(bands), balance = 0f)
 
         val input = stereoTone(400.0, amplitude = 24_000.0)
         val output = run(processor, input)
@@ -152,18 +146,20 @@ class EqualizerProcessorTest {
         assertTrue("output peaked at $peak, past the limiter's $ceiling", peak <= ceiling + 1)
     }
 
-    /** Half the peak boost, not all of it: a lone +12 dB band costs the rest of the mix 6 dB. */
+    /** The make-up is the full auto pre-amp: minus the summed response's largest positive gain. */
     @Test
-    fun `the make-up takes back half of the boost`() {
-        val bands = MutableList(EqLayout.MANUAL_COUNT) { 0f }
-        bands[3] = EqLayout.MANUAL_RANGE_DB
-        assertEquals(-EqLayout.MANUAL_RANGE_DB / 2, manualCurve(bands).preampDb, 0.1f)
+    fun `the make-up takes back the summed response peak`() {
+        val bands = MutableList(EqGrid15.BANDS) { 0f }
+        bands[8] = EqGrid15.RANGE_DB
+        val curve = EqGrid15.curve(bands)
+        assertEquals(-EqGrid15.RANGE_DB, curve.preampDb, 0.2f)
+        assertEquals(ParametricEq.autoPreampDb(curve.bands()), curve.preampDb, 1e-4f)
     }
 
     @Test
     fun `a switched-off equaliser hands the signal back untouched`() {
         val processor = EqualizerProcessor()
-        processor.setTuning(enabled = false, curve = manualCurve(EqualizerPreset.ROCK.bands), balance = 0.5f)
+        processor.setTuning(enabled = false, curve = EqGrid15.curve(EqualizerPreset.ROCK.bands), balance = 0.5f)
         val input = stereoTone(1_000.0)
         assertArrayEqualsShort(input, run(processor, input))
     }
@@ -178,14 +174,14 @@ class EqualizerProcessorTest {
     @Test
     fun `once the switch-off has glided down the passthrough is exact again`() {
         val processor = EqualizerProcessor()
-        processor.setTuning(enabled = true, curve = manualCurve(EqualizerPreset.BASS_BOOST.bands), balance = 0f)
+        processor.setTuning(enabled = true, curve = EqGrid15.curve(EqualizerPreset.BASS_BOOST.bands), balance = 0f)
         val format = AudioProcessor.AudioFormat(SAMPLE_RATE, 2, C.ENCODING_PCM_16BIT)
         processor.configure(format)
         processor.flush()
 
         val chunk = stereoTone(1_000.0, frames = 4_096)
         drain(processor, chunk)
-        processor.setTuning(enabled = false, curve = manualCurve(EqualizerPreset.FLAT.bands), balance = 0f)
+        processor.setTuning(enabled = false, curve = EqGrid15.curve(EqualizerPreset.FLAT.bands), balance = 0f)
         // A second of audio is far longer than the glide needs.
         repeat(12) { drain(processor, chunk) }
         assertArrayEqualsShort(chunk, drain(processor, chunk))
@@ -197,7 +193,7 @@ class EqualizerProcessorTest {
             if (preset == EqualizerPreset.CUSTOM) continue
             assertEquals(
                 "${preset.name} should have one value per band",
-                EqLayout.MANUAL_COUNT,
+                EqGrid15.BANDS,
                 preset.bandsDb.size,
             )
         }
@@ -206,7 +202,7 @@ class EqualizerProcessorTest {
     @Test
     fun `a preset's own bands name it, and anything else is custom`() {
         assertEquals(EqualizerPreset.ROCK, EqualizerPreset.matching(EqualizerPreset.ROCK.bands))
-        assertEquals(EqualizerPreset.CUSTOM, EqualizerPreset.matching(List(EqLayout.MANUAL_COUNT) { 7f }))
+        assertEquals(EqualizerPreset.CUSTOM, EqualizerPreset.matching(List(EqGrid15.BANDS) { 7f }))
     }
 
     /** Attenuation only — a curve is never allowed to make itself louder. */
@@ -214,8 +210,39 @@ class EqualizerProcessorTest {
     fun `the make-up attenuation never becomes a boost`() {
         for (preset in EqualizerPreset.entries) {
             if (preset == EqualizerPreset.CUSTOM) continue
-            val preamp = manualCurve(preset.bands).preampDb
+            val preamp = EqGrid15.curve(preset.bands).preampDb
             assertTrue("${preset.name} asked for $preamp dB of make-up", preamp <= 0.001f)
+        }
+    }
+
+    @Test
+    fun `legacy default settings stay the idle flat chain`() {
+        val effective = EqComposer.compose(EqState())
+        assertTrue(!effective.enabled)
+        val processor = EqualizerProcessor()
+        processor.setTuning(effective.enabled, effective.curve, 0f)
+        val input = stereoTone(1_000.0)
+        assertArrayEqualsShort(input, run(processor, input))
+    }
+
+    @Test
+    fun `legacy manual fixture migrates and matches the old response at old centres`() {
+        val legacy = listOf(6f, 4f, 0f, -2f, 1f, 2f, 3f)
+        val migrated = EqGrid15.migrateLegacyBands(legacy)
+        val newCurve = EqGrid15.curve(migrated)
+        val oldBands = EqGrid15.legacyManualBands(legacy)
+        val processor = EqualizerProcessor()
+        processor.setTuning(enabled = true, curve = newCurve, balance = 0f)
+        val newBands = EqGrid15.bands(migrated)
+        for (hz in EqGrid15.LEGACY_CENTRES_HZ) {
+            val before = ParametricEq.responseDb(oldBands, hz)
+            val after = ParametricEq.responseDb(newBands, hz)
+            assertEquals("migrated curve at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
+            // Verify the processor realises that curve below the bilinear warping region.
+            if (hz <= 6_000f) {
+                val measured = measure(processor, hz.toDouble()) - newCurve.preampDb
+                assertEquals("migrated processor at $hz Hz", after.toDouble(), measured, 0.5)
+            }
         }
     }
 
@@ -225,11 +252,11 @@ class EqualizerProcessorTest {
     private fun measureBand(
         band: Int,
         gainDb: Float,
-        atHz: Double = EqLayout.MANUAL_BANDS_HZ[band].toDouble(),
+        atHz: Double = EqGrid15.CENTERS_HZ[band].toDouble(),
     ): Double {
-        val bands = MutableList(EqLayout.MANUAL_COUNT) { 0f }
+        val bands = MutableList(EqGrid15.BANDS) { 0f }
         bands[band] = gainDb
-        val curve = manualCurve(bands)
+        val curve = EqGrid15.curve(bands)
         val processor = EqualizerProcessor()
         processor.setTuning(enabled = true, curve = curve, balance = 0f)
         return measure(processor, atHz) - curve.preampDb

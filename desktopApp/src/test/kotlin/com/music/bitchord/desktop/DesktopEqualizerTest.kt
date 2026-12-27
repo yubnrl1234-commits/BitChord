@@ -1,10 +1,10 @@
 package com.music.bitchord.desktop
 
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqGrid15
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.playback.PeakLimiter
-import com.music.bitchord.playback.manualCurve
-import com.music.bitchord.playback.toneCurve
+import com.music.bitchord.playback.ParametricEq
+import com.music.bitchord.playback.TonePad
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -25,59 +25,54 @@ import kotlin.test.assertTrue
  * the result by correlation at the frequency it was generated at, and the gain is compared against
  * what the curve promised.
  *
- * A port of Android's `EqualizerProcessorTest`, against the same shared curves.
+ * A port of Android's `EqualizerProcessorTest`, against the same shared curves. The old fixed-slot
+ * EQ is gone: the default curve is the shared 15-band grid, and the tone pad is its 15-band macro.
  */
 class DesktopEqualizerTest {
 
     @Test
     fun aBandLiftsItsOwnCentreByTheDecibelsItWasGiven() {
-        // The five interior bands are bells, and a bell's gain at its centre is the gain it was set
-        // to; the two ends are shelves and are checked separately.
-        for (band in 1 until EqLayout.MANUAL_COUNT - 1) {
+        for (band in 0 until EqGrid15.BANDS) {
             assertEquals(BOOST_DB.toDouble(), measureBand(band, BOOST_DB), TOLERANCE_DB, "band $band")
         }
     }
 
     @Test
     fun aBandCutsItsOwnCentreByTheDecibelsItWasGiven() {
-        for (band in 1 until EqLayout.MANUAL_COUNT - 1) {
+        for (band in 0 until EqGrid15.BANDS) {
             assertEquals(-BOOST_DB.toDouble(), measureBand(band, -BOOST_DB), TOLERANCE_DB, "band $band")
         }
     }
 
-    /**
-     * A shelf's labelled frequency is its corner, which is half way up its travel, so 60 Hz reads
-     * +3 dB when the slider says +6 and the full +6 arrives below it.
-     */
+    /** All fifteen grid bands are peaking bells, including the 25 Hz and 16 kHz ends. */
     @Test
-    fun theEndBandsAreShelvesHalfWayUpAtTheirCorner() {
-        val low = EqLayout.MANUAL_BANDS_HZ[0].toDouble()
-        assertEquals(BOOST_DB / 2.0, measureBand(0, BOOST_DB, low), TOLERANCE_DB, "60 Hz corner")
-        assertEquals(BOOST_DB.toDouble(), measureBand(0, BOOST_DB, 20.0), TOLERANCE_DB, "20 Hz shelf")
-
-        val top = EqLayout.MANUAL_COUNT - 1
-        val high = EqLayout.MANUAL_BANDS_HZ.last().toDouble()
-        assertEquals(BOOST_DB / 2.0, measureBand(top, BOOST_DB, high), TOLERANCE_DB, "14 kHz corner")
+    fun everyGridBandIsAPeakAtItsCentre() {
+        assertEquals(BOOST_DB.toDouble(), measureBand(0, BOOST_DB, 25.0), TOLERANCE_DB, "25 Hz peak")
+        assertEquals(BOOST_DB.toDouble(), measureBand(14, BOOST_DB, 16_000.0), TOLERANCE_DB, "16 kHz peak")
     }
 
     /** The pad's horizontal axis: left warm, right bright, by equal amounts. */
     @Test
     fun theTonePadTiltsTheSpectrum() {
-        val bright = toneCurve(x = EqLayout.TONE_STEPS, y = 0, focused = false)
-        val corner = (EqLayout.TONE_STEPS * EqLayout.TONE_DB_PER_STEP).toDouble()
+        val bright = TonePad.curve(x = TonePad.STEPS, y = 0, focused = false)
+        val corner = (TonePad.STEPS * TonePad.DB_PER_STEP).toDouble()
         val equalizer = DesktopEqualizer().also { it.setTuning(true, bright, 0f) }
 
         assertEquals(-corner, measure(equalizer, 60.0) - bright.preampDb, TILT_TOLERANCE_DB, "bass cut")
-        assertEquals(corner, measure(equalizer, 12_000.0) - bright.preampDb, TILT_TOLERANCE_DB, "treble lift")
+        // The fitted 15-band tilt lifts the top end smoothly; compare the filter
+        // against the shared curve's own 6 kHz response and require a real lift.
+        val expectedTreble = ParametricEq.responseDb(bright.bands(), 6_000f).toDouble()
+        assertTrue(expectedTreble > 3.5, "the tilt curve should lift 6 kHz by at least 3.5 dB, was $expectedTreble")
+        assertEquals(expectedTreble, measure(equalizer, 6_000.0) - bright.preampDb, TILT_TOLERANCE_DB, "treble lift")
     }
 
     /** And its vertical one, which only ever touches the middle. */
     @Test
     fun theTonePadsContourMovesTheMidsAndLeavesTheEndsAlone() {
-        val forward = toneCurve(x = 0, y = EqLayout.TONE_STEPS, focused = true)
+        val forward = TonePad.curve(x = 0, y = TonePad.STEPS, focused = true)
         val equalizer = DesktopEqualizer().also { it.setTuning(true, forward, 0f) }
 
-        val expected = (EqLayout.TONE_STEPS * EqLayout.TONE_DB_PER_STEP).toDouble()
+        val expected = (TonePad.STEPS * TonePad.DB_PER_STEP).toDouble()
         assertEquals(expected, measure(equalizer, 1_000.0) - forward.preampDb, TOLERANCE_DB, "1 kHz")
         val bass = measure(equalizer, 60.0) - forward.preampDb
         assertTrue(abs(bass) < 0.5, "60 Hz should be left alone, was $bass dB")
@@ -86,9 +81,9 @@ class DesktopEqualizerTest {
     /** Focused is narrower than Broad, and that is the whole of the difference. */
     @Test
     fun focusedIsNarrowerThanBroadAtTheSameSetting() {
-        val steps = EqLayout.TONE_STEPS
-        val broadCurve = toneCurve(0, steps, focused = false)
-        val focusedCurve = toneCurve(0, steps, focused = true)
+        val steps = TonePad.STEPS
+        val broadCurve = TonePad.curve(0, steps, focused = false)
+        val focusedCurve = TonePad.curve(0, steps, focused = true)
 
         // An octave below the 1 kHz centre, where the two skirts are furthest apart.
         val broad = measure(DesktopEqualizer().also { it.setTuning(true, broadCurve, 0f) }, 500.0) -
@@ -101,7 +96,7 @@ class DesktopEqualizerTest {
     @Test
     fun balanceSilencesTheSideItIsPushedAwayFrom() {
         val equalizer = DesktopEqualizer()
-        equalizer.setTuning(true, manualCurve(EqualizerPreset.FLAT.bands), balance = -1f)
+        equalizer.setTuning(true, EqGrid15.curve(List(EqGrid15.BANDS) { 0f }), balance = -1f)
         val output = run(equalizer, stereoTone(1_000.0))
 
         val right = (1 until output.size step 2).maxOf { abs(output[it]) }
@@ -111,14 +106,13 @@ class DesktopEqualizerTest {
     }
 
     /**
-     * The make-up only takes back half of a boost, so every band up as far as it goes on a loud tone
-     * runs well past full scale, and nothing after this on the desktop would catch it. The limiter
-     * has to hold it under its ceiling.
+     * The pre-amp takes back the total boosted peak, but the limiter has to hold anything that
+     * still passes full scale under its ceiling.
      */
     @Test
     fun boostingEveryBandAtOnceDoesNotClip() {
         val equalizer = DesktopEqualizer()
-        equalizer.setTuning(true, manualCurve(List(EqLayout.MANUAL_COUNT) { EqLayout.MANUAL_RANGE_DB }), 0f)
+        equalizer.setTuning(true, EqGrid15.curve(List(EqGrid15.BANDS) { EqGrid15.RANGE_DB }), 0f)
         val peak = run(equalizer, stereoTone(400.0, amplitude = 0.75f)).maxOf { abs(it) }
         assertTrue(peak <= PeakLimiter.CEILING + 1e-5f, "output peaked at $peak, past the limiter's ceiling")
     }
@@ -126,7 +120,7 @@ class DesktopEqualizerTest {
     @Test
     fun aSwitchedOffEqualiserHandsTheSignalBackUntouched() {
         val equalizer = DesktopEqualizer()
-        equalizer.setTuning(false, manualCurve(EqualizerPreset.ROCK.bands), balance = 0.5f)
+        equalizer.setTuning(false, EqGrid15.curve(EqualizerPreset.ROCK.bands), balance = 0.5f)
         val input = stereoTone(1_000.0)
         val output = run(equalizer, input)
         for (index in input.indices) {
@@ -143,10 +137,10 @@ class DesktopEqualizerTest {
     fun onceTheSwitchOffHasGlidedDownThePassthroughIsExactAgain() {
         val equalizer = DesktopEqualizer()
         equalizer.configure(2, SAMPLE_RATE)
-        equalizer.setTuning(true, manualCurve(EqualizerPreset.BASS_BOOST.bands), 0f)
+        equalizer.setTuning(true, EqGrid15.curve(EqualizerPreset.BASS_BOOST.bands), 0f)
         val chunk = stereoTone(1_000.0, frames = 4_096)
         equalizer.process(chunk.copyOf(), chunk.size)
-        equalizer.setTuning(false, manualCurve(EqualizerPreset.FLAT.bands), 0f)
+        equalizer.setTuning(false, EqGrid15.curve(EqualizerPreset.FLAT.bands), 0f)
         // A second of audio is far longer than the glide needs.
         repeat(12) { equalizer.process(chunk.copyOf(), chunk.size) }
 
@@ -160,9 +154,42 @@ class DesktopEqualizerTest {
     fun theMakeUpAttenuationNeverBecomesABoost() {
         for (preset in EqualizerPreset.entries) {
             if (preset == EqualizerPreset.CUSTOM) continue
-            val preamp = manualCurve(preset.bands).preampDb
+            val preamp = EqGrid15.curve(preset.bands).preampDb
             assertTrue(preamp <= 0.001f, "${preset.name} asked for $preamp dB of make-up")
         }
+    }
+
+    @Test
+    fun legacySettingsMigrateOntoTheFifteenBandGrid() {
+        val manual = DesktopEqualizerSettings.migrateLegacy(
+            legacyCsv = "6,4,0,-2,1,2,3",
+            mode = DesktopEqualizerMode.MANUAL,
+            toneX = 0,
+            toneY = 0,
+            focused = false,
+        )
+        assertEquals(15, manual.size)
+        val migratedBands = EqGrid15.bands(manual)
+        for (hz in EqGrid15.LEGACY_CENTRES_HZ) {
+            val before = ParametricEq.responseDb(EqGrid15.legacyManualBands(listOf(6f, 4f, 0f, -2f, 1f, 2f, 3f)), hz)
+            val after = ParametricEq.responseDb(migratedBands, hz)
+            assertEquals(before.toDouble(), after.toDouble(), 0.5, "manual migration at $hz Hz")
+        }
+
+        val tone = DesktopEqualizerSettings.migrateLegacy(
+            legacyCsv = "",
+            mode = DesktopEqualizerMode.DYNAMIC,
+            toneX = 3,
+            toneY = -2,
+            focused = true,
+        )
+        assertEquals(EqGrid15.migrateLegacyTone(3, -2, true), tone)
+
+        // Bad or missing values fall back to flat without throwing.
+        assertEquals(List(EqGrid15.BANDS) { 0f }, DesktopEqualizerSettings.migrateLegacy(null, DesktopEqualizerMode.MANUAL, 0, 0, false))
+        assertTrue(DesktopEqualizerSettings.parseGrid15("1,2,3") == null)
+        assertTrue(DesktopEqualizerSettings.parseGrid15("oops,2,3,4,5,6,7,8,9,10,11,12,13,14,15") == null)
+        assertEquals(15, DesktopEqualizerSettings.parseGrid15(List(15) { "1" }.joinToString(","))!!.size)
     }
 
     // ---- Harness -----------------------------------------------------------
@@ -171,11 +198,11 @@ class DesktopEqualizerTest {
     private fun measureBand(
         band: Int,
         gainDb: Float,
-        atHz: Double = EqLayout.MANUAL_BANDS_HZ[band].toDouble(),
+        atHz: Double = EqGrid15.CENTERS_HZ[band].toDouble(),
     ): Double {
-        val bands = MutableList(EqLayout.MANUAL_COUNT) { 0f }
+        val bands = MutableList(EqGrid15.BANDS) { 0f }
         bands[band] = gainDb
-        val curve = manualCurve(bands)
+        val curve = EqGrid15.curve(bands)
         val equalizer = DesktopEqualizer().also { it.setTuning(true, curve, 0f) }
         return measure(equalizer, atHz) - curve.preampDb
     }

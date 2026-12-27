@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -50,7 +51,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
-import com.music.bitchord.playback.EqLayout
+import com.music.bitchord.playback.EqGrid15
+import com.music.bitchord.playback.TonePad
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.ui.icons.BitChordIcons
 import java.util.Locale
@@ -63,9 +65,9 @@ import kotlin.math.roundToInt
  * **Dynamic** is a tone pad: one puck over a dot grid, tilting the spectrum left-to-right and
  * shaping the middle of it bottom-to-top, with Broad and Focused choosing how wide each move is.
  *
- * **Manual** is the seven-band graphic equaliser, with a preset list beside it.
+ * **Manual** is the 15-band graphic equaliser, with a preset list beside it.
  *
- * Both drive the same filters — [EqLayout], shared with the Android build — so the tab is a way of
+ * Both drive the same 15-band model — [EqGrid15], shared with the Android build — so the tab is a way of
  * describing a curve rather than a different piece of audio machinery.
  *
  * Laid out for a window rather than transcribed from the phone: the two tabs sit in a dialog wide
@@ -266,7 +268,7 @@ private fun WidthChoice(label: String, selected: Boolean, onClick: () -> Unit) {
  */
 @Composable
 private fun TonePad(x: Int, y: Int, onChange: (Int, Int) -> Unit) {
-    val steps = EqLayout.TONE_STEPS
+    val steps = TonePad.STEPS
     // The gesture block is keyed on something that never changes, so it captures whatever was in
     // scope then. Read through these and a second drag starts from where the puck actually is.
     val latestX by rememberUpdatedState(x)
@@ -411,10 +413,10 @@ private fun ManualTab() {
  */
 @Composable
 private fun BandSliders(bands: List<Float>, modifier: Modifier = Modifier, onChange: (List<Float>) -> Unit) {
-    Row(modifier, horizontalArrangement = Arrangement.SpaceBetween) {
-        EqLayout.MANUAL_BANDS_HZ.forEachIndexed { index, hz ->
+    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.Start) {
+        EqGrid15.CENTERS_HZ.forEachIndexed { index, hz ->
             val value = bands.getOrElse(index) { 0f }
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.width(34.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     formatGain(value),
                     style = MaterialTheme.typography.labelSmall,
@@ -440,7 +442,7 @@ private fun BandSliders(bands: List<Float>, modifier: Modifier = Modifier, onCha
 
 @Composable
 private fun BandFader(value: Float, onChange: (Float) -> Unit) {
-    val range = EqLayout.MANUAL_RANGE_DB
+    val range = EqGrid15.RANGE_DB
     val latest by rememberUpdatedState(value)
     // The caller's lambda closes over the whole band list; a stale one writes the other bands back.
     val currentOnChange by rememberUpdatedState(onChange)

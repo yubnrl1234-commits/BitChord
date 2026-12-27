@@ -9,15 +9,17 @@ import org.junit.Test
 
 class EqCompositionTest {
 
+    private val migratedFixture: List<Float> = EqGrid15.migrateLegacyBands(listOf(6f, 4f, 0f, -2f, 1f, 2f, 3f))
+
     private fun manualState(
-        bands: List<Float> = listOf(4f, 2f, 0f, 1f, 0f, -1f, 2f),
+        bands: List<Float> = migratedFixture,
         presetId: String = EqualizerPreset.CUSTOM.name,
         extra: EqState = EqState(),
     ): EqState = extra.copy(
         user = UserEqLayer(
             presetId = presetId,
             mode = UserEqMode.MANUAL,
-            bandGainsDb = bands,
+            grid15BandsDb = bands,
             enabled = true,
         ),
     )
@@ -39,7 +41,6 @@ class EqCompositionTest {
             active = true,
         )
         return manualState(
-            bands = listOf(4f, 2f, 0f, 1f, 0f, -1f, 2f),
             extra = EqState(headphone = headphone, song = song),
         )
     }
@@ -58,8 +59,8 @@ class EqCompositionTest {
             assertTrue(effective.bandCount <= ParametricEq.MAX_EQ_BANDS)
             assertEquals(effective.bandCount, effective.curve.bandCount)
         }
-        // 15 grid bands for the legacy user curve plus 2 headphone filters is
-        // over budget, so the merge must be reported, not hidden.
+        // 15 grid bands plus 2 headphone filters is over budget, so the merge
+        // must be reported, not hidden.
         assertTrue(effective.approximation.happened)
         assertTrue(effective.bandCount <= ParametricEq.MAX_EQ_BANDS)
         assertTrue(effective.approximation.summary.isNotBlank())
@@ -71,7 +72,7 @@ class EqCompositionTest {
             s.copy(
                 learned = LearnedTasteLayer(
                     enabled = true,
-                    offsetsDb = listOf(0f, 0f, 0f, 2f, 0f, 0f, 0f, 0f, 0f, 0f),
+                    offsetsDb = List(15) { i -> if (i == 3) 2f else 0f },
                     active = true,
                 ),
             )
@@ -122,12 +123,12 @@ class EqCompositionTest {
     @Test
     fun `preset change leaves other layers untouched and carries the user layer notice`() {
         val before = withThreeLayers().copy(
-            learned = LearnedTasteLayer(enabled = true, offsetsDb = listOf(0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f), active = true),
+            learned = LearnedTasteLayer(enabled = true, offsetsDb = List(15) { i -> if (i == 1) 1f else 0f }, active = true),
         )
         val after = before.copy(
             user = before.user.copy(
                 presetId = EqualizerPreset.BASS_BOOST.name,
-                bandGainsDb = EqualizerPreset.BASS_BOOST.bands,
+                grid15BandsDb = EqualizerPreset.BASS_BOOST.bands,
             ),
         )
         val effectiveBefore = EqComposer.compose(before)
@@ -147,14 +148,14 @@ class EqCompositionTest {
     }
 
     @Test
-    fun `old saved manual settings migrate to an identical curve`() {
-        val bands = listOf(6f, 4f, 0f, -2f, 1f, 2f, 3f)
-        val legacy = manualCurve(bands)
+    fun `old saved manual settings migrate to the new fifteen band curve`() {
+        val legacyBands = listOf(6f, 4f, 0f, -2f, 1f, 2f, 3f)
+        val migrated = EqGrid15.migrateLegacyBands(legacyBands)
         val state = EqState(
             user = UserEqLayer(
-                presetId = EqualizerPreset.matching(bands).name,
+                presetId = EqualizerPreset.matching(migrated).name,
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = bands,
+                grid15BandsDb = migrated,
                 enabled = true,
             ),
             // New layers are off; even stored data must not alter the old curve.
@@ -163,25 +164,23 @@ class EqCompositionTest {
             learned = LearnedTasteLayer(enabled = false, offsetsDb = List(10) { -2f }),
         )
         val effective = EqComposer.compose(state)
-        assertTrue("only the legacy user layer is active", effective.legacyOnly)
-        assertEquals(legacy.preampDb.toDouble(), effective.preampDb.toDouble(), 1e-5)
-        assertEquals(legacy.bandCount, effective.curve.bandCount)
-        for (i in 0 until legacy.bandCount) {
-            assertEquals(legacy.bandTypes[i], effective.curve.bandTypes[i])
-            assertEquals(legacy.bandFreqsHz[i].toDouble(), effective.curve.bandFreqsHz[i].toDouble(), 1e-5)
-            assertEquals(legacy.bandGainsDb[i].toDouble(), effective.curve.bandGainsDb[i].toDouble(), 1e-5)
-            assertEquals(legacy.bandQs[i].toDouble(), effective.curve.bandQs[i].toDouble(), 1e-5)
+        val oldBands = LegacyEqReference.manualCurve(legacyBands)
+        for (hz in LegacyEqReference.MANUAL_HZ) {
+            val before = ParametricEq.responseDb(oldBands, hz)
+            val after = EqComposer.sampleLogGrid(effective.combinedDb, hz)
+            assertEquals("migrated response at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
         }
-        for (hz in EqComposer.GRID_HZ) {
-            val oldDb = ParametricEq.responseDb(legacy.bands(), hz)
-            val newDb = EqComposer.sampleLogGrid(effective.combinedDb, hz)
-            assertEquals("legacy response at $hz Hz", oldDb.toDouble(), newDb.toDouble(), 0.05)
+        // The composed curve is the 15-band grid curve itself; no legacy path remains.
+        val expected = EqGrid15.curve(migrated)
+        assertEquals(expected.preampDb.toDouble(), effective.preampDb.toDouble(), 1e-4)
+        assertEquals(expected.bandCount, effective.curve.bandCount)
+        for (i in 0 until expected.bandCount) {
+            assertEquals(expected.bandFreqsHz[i].toDouble(), effective.curve.bandFreqsHz[i].toDouble(), 1e-5)
         }
     }
 
     @Test
-    fun `old saved tone pad settings migrate to an identical curve`() {
-        val legacy = toneCurve(x = 3, y = -2, focused = true)
+    fun `old saved tone pad settings migrate to a fifteen band curve within 0_5 dB`() {
         val state = EqState(
             user = UserEqLayer(
                 mode = UserEqMode.DYNAMIC,
@@ -192,21 +191,53 @@ class EqCompositionTest {
             ),
         )
         val effective = EqComposer.compose(state)
-        assertTrue(effective.legacyOnly)
-        assertEquals(legacy.preampDb.toDouble(), effective.preampDb.toDouble(), 1e-5)
-        assertEquals(legacy.curveShape(), effective.curve.curveShape())
+        assertEquals(15, effective.bandCount)
+        assertTrue(effective.toneDb.any { abs(it) > 0.5f })
+        val oldBands = LegacyEqReference.toneCurve(3, -2, focused = true)
+        val centres = LegacyEqReference.MANUAL_HZ.toList() + listOf(250f, 1_000f, 4_000f)
+        for (hz in centres) {
+            val before = ParametricEq.responseDb(oldBands, hz)
+            val after = EqComposer.sampleLogGrid(effective.combinedDb, hz)
+            assertEquals("tone migration at $hz Hz", before.toDouble(), after.toDouble(), 0.5)
+        }
+    }
+
+    @Test
+    fun `tone pad macro never overwrites user bands or presets`() {
+        val presetBands = EqualizerPreset.ROCK.bands
+        val base = EqState(
+            user = UserEqLayer(
+                presetId = EqualizerPreset.ROCK.name,
+                mode = UserEqMode.MANUAL,
+                grid15BandsDb = presetBands,
+                enabled = true,
+            ),
+        )
+        val manual = EqComposer.compose(base)
+        // Tone puck moved while Manual is active: the user layer is unchanged.
+        val moved = base.copy(user = base.user.copy(toneX = 5, toneY = -4, focused = true))
+        val manualAfterMove = EqComposer.compose(moved)
+        assertEquals(presetBands, manualAfterMove.state.user.grid15BandsDb)
+        assertEquals(EqualizerPreset.ROCK, EqualizerPreset.matching(manualAfterMove.state.user.grid15BandsDb))
+        assertEquals(manual.userDb, manualAfterMove.userDb)
+        assertTrue("tone contribution is still computed separately", manualAfterMove.toneDb.any { abs(it) > 0.5f })
+        // Switching to Dynamic uses the tone macro; the saved band gains survive.
+        val dynamic = moved.copy(user = moved.user.copy(mode = UserEqMode.DYNAMIC))
+        val dynamicEffective = EqComposer.compose(dynamic)
+        assertEquals(presetBands, dynamicEffective.state.user.grid15BandsDb)
+        assertTrue(dynamicEffective.userDb.any { abs(it) > 0.5f })
     }
 
     @Test
     fun `manual slider feedback is relative to the total and excludes live song adaptation`() {
-        val bands = listOf(0f, 0f, 0f, 3f, 0f, 0f, 0f)
+        val bands = List(15) { i -> if (i == 8) 3f else 0f }
         val withoutSong = EqState(
-            user = UserEqLayer(mode = UserEqMode.MANUAL, bandGainsDb = bands, enabled = true),
+            user = UserEqLayer(mode = UserEqMode.MANUAL, grid15BandsDb = bands, enabled = true),
         )
         val withSong = withoutSong.copy(
             song = SongAdaptationLayer(
                 enabled = true,
-                offsetsDb = listOf(3f, 3f, 3f, 3f, 3f, 3f, 3f, 3f, 3f, 3f),
+                offsetsDb = List(15) { 3f },
                 active = true,
             ),
         )
@@ -249,11 +280,11 @@ class EqCompositionTest {
             headphone = HeadphoneCorrectionLayer(enabled = true, bands = headphoneBands),
             user = UserEqLayer(
                 mode = UserEqMode.MANUAL,
-                bandGainsDb = listOf(1f, 1f, 1f, 1f, 1f, 1f, 1f),
+                grid15BandsDb = List(15) { 1f },
                 enabled = true,
             ),
-            song = SongAdaptationLayer(enabled = true, offsetsDb = List(10) { i -> if (i < 3) 2f else 0f }),
-            learned = LearnedTasteLayer(enabled = true, offsetsDb = List(10) { i -> if (i in 3..4) 1f else 0f }),
+            song = SongAdaptationLayer(enabled = true, offsetsDb = List(15) { i -> if (i < 3) 2f else 0f }),
+            learned = LearnedTasteLayer(enabled = true, offsetsDb = List(15) { i -> if (i in 3..4) 1f else 0f }),
         )
         val effective = EqComposer.compose(state)
         val info = effective.approximation
@@ -270,15 +301,14 @@ class EqCompositionTest {
         assertTrue("output must contain bands, not silently drop everything", effective.bandCount > 0)
     }
 
-    private fun EqCurve.curveShape(): List<Float> {
-        val out = ArrayList<Float>(bandCount * 4 + 1)
-        out.add(preampDb)
-        for (i in 0 until bandCount) {
-            out.add(bandTypes[i].toFloat())
-            out.add(bandFreqsHz[i])
-            out.add(bandGainsDb[i])
-            out.add(bandQs[i])
-        }
-        return out
+    @Test
+    fun `legacy default settings compose to the idle flat curve`() {
+        val state = EqState()
+        val effective = EqComposer.compose(state)
+        assertFalse(effective.enabled)
+        assertEquals(0, effective.bandCount)
+        assertEquals(EqCurve.FLAT.preampDb.toRawBits(), effective.curve.preampDb.toRawBits())
+        assertEquals(0, effective.curve.bandCount)
+        assertTrue(effective.combinedDb.all { it.toRawBits() == 0 })
     }
 }

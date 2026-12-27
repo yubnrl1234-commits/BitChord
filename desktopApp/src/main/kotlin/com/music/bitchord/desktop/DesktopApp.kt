@@ -7091,7 +7091,7 @@ private fun DesktopSettingsScreen(
                     SettingsNavigationRow(
                         title = DesktopStrings["equalizer", "Equalizer"],
                         subtitle = if (eqOn) {
-                            DesktopStrings["equalizer_subtitle", "Tone, seven bands and balance"]
+                            DesktopStrings["equalizer_subtitle", "Tone, 15 bands and balance"]
                         } else {
                             DesktopStrings["d_off", "Off"]
                         },

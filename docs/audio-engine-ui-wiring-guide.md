@@ -24,7 +24,16 @@ behavior, see [dsp-ui-wiring-guide.md](dsp-ui-wiring-guide.md).
 - `AudioEngineController` persists its own settings in the private
   `audio_engine` `SharedPreferences` file (`auto_eq_enabled`, `auto_strength`,
   `auto_range_db`, `auto_target`, `song_adaptation_enabled`,
-  `learned_taste_enabled`, `manual_profile_<deviceKey>`). Treat these as
+  `learned_taste_enabled`, `manual_profile_<deviceKey>`,
+  `device_effects_<deviceKey>`, `device_effects_global`,
+  `device_effects_car_active`). `device_effects_<deviceKey>` is a per-device
+  effect profile (widener, crossfeed, room/convolver, Auto-EQ on/intensity/range)
+  written as versioned text; car outputs get conservative defaults the first
+  time they are active and the user's edits inside a car stay in that car's
+  profile, never in the global defaults. While a car profile overrides the
+  global values, `device_effects_global` keeps the pre-car snapshot and
+  `device_effects_car_active` is true, so a restart inside a car can still
+  restore the user's normal settings. Treat these as
   controller-owned; change them only through the intents. A missing
   `auto_eq_enabled` reads as `false` (Auto-EQ off until switched on); missing
   `auto_strength` reads as `60f`; missing `learned_taste_enabled` reads as
@@ -47,7 +56,8 @@ Top-level fields of `AudioEngineState`:
 | `autoStrengthPercent` | `Float` | `60f` | AutoEQ live intensity, 0..100 (percent). Bind the slider to this field and send `setAutoStrength`. |
 | `autoRangeDb` | `Float` | `3f` | Live AutoEQ range cap in dB, 1..6. Bind the slider to this field and send `setAutoRangeDb`. |
 | `autoTarget` | `AutoEqTarget` | `AutoEqTarget.NEUTRAL` | Target curve for the live song layer (`NEUTRAL`, `WARM`, `BRIGHT`, `BASSY`, `BY_STYLE`). Send `setAutoTarget`. |
-| `autoEqActivity` | `AutoEqActivity` | `AutoEqActivity()` | Observable "why is nothing changing?" state for the live layer: `reason`, `smoothedTonalDb`, `targetDb`, `rawOffsetsDb`, `finalOffsetsDb`, `pendingWindows`, `consecutiveWindowsOverThreshold`, `timeSinceLastChangeMs`, `style`, `styleConfidence`, `targetChoice`, `intensityPercent`, `rangeDb`, `compareActive` and `statusText`. Read-only. |
+| `autoCategory` | `AutoEqCategory` | `AutoEqCategory.HEADPHONES` | Target family for the active output category: `HEADPHONES`, `SPEAKER` (built-in speaker) or `CAR` (`CAR_BLUETOOTH`, `CAR_PROJECTION`). The category house curve is added on top of the target/style curve; car defaults to a 2 dB range cap. Read-only. |
+| `autoEqActivity` | `AutoEqActivity` | `AutoEqActivity()` | Observable "why is nothing changing?" state for the live layer: `reason`, `smoothedTonalDb`, `targetDb`, `rawOffsetsDb`, `finalOffsetsDb`, `pendingWindows`, `consecutiveWindowsOverThreshold`, `timeSinceLastChangeMs`, `style`, `styleConfidence`, `targetChoice`, `category`, `intensityPercent`, `rangeDb`, `compareActive` and `statusText`. Read-only. |
 | `learnedTasteEnabled` | `Boolean` | `true` | Persisted Learned taste toggle. Bind the switch to this field and send `setLearnedTasteEnabled`. |
 | `autoEqBaselineBands` | `List<EqBand>` | `emptyList()` | Read-only AutoEQ baseline bands for the active device; empty when Auto-EQ is off or no profile is applied. |
 | `effectiveEq` | `EffectiveEq` | `EffectiveEq()` | The composed four-layer curve (headphone correction, user, song adaptation, learned taste) and its pre-amp. Read-only; the same value is on `AudioEngineBus.effectiveEq`. |
@@ -75,6 +85,7 @@ Derived property:
 | `confidence` | `Float` | `0f` | Match confidence in 0..1. Show as `round(confidence * 100)` percent. A manual pick reports `1f`. |
 | `manual` | `Boolean` | `false` | `true` when the listener picked the profile by hand (remembered per `deviceKey`). Show the manual badge and offer a way back to automatic matching. |
 | `applied` | `Boolean` | `false` | `true` when a profile is currently applied as the device baseline. When `false` but `profileName` is non-null, it is only a suggestion below the auto-apply threshold; do not call it applied. |
+| `noMeasuredProfile` | `Boolean` | `false` | `true` for car outputs, which have no measured AutoEQ profile: the baseline is flat and the learner still adapts from the user's adjustments. |
 
 Automatic matching only applies a profile at or above
 `AutoEqMatcher.AUTO_APPLY_THRESHOLD` (0.55). A manual pick always applies when
@@ -146,6 +157,7 @@ through the service bridge; each updates `state` when it finishes.
 | `setAutoStrength(percent)` | `Float` | Clamps to 0..100, persists it and updates the AutoEQ policy. | Bind the Intensity slider. Values above/below the range are clamped, not rejected. |
 | `setAutoRangeDb(db)` | `Float` | Clamps to 1..6 dB, persists it and updates the policy ceiling. Default is 3 dB. | Bind the Range slider. |
 | `setAutoTarget(target)` | `AutoEqTarget` | Persists the target choice and updates the policy. | Target chips: Neutral, Warm, Bright, Bassy, By style. |
+| `onEffectsChanged()` | none | Saves the active device's current widener, crossfeed, room and Auto-EQ settings into that device's own profile (`device_effects_<deviceKey>`). No-op before a device is known. | Called after any sound-control change while a device is active. |
 | `setAutoEqCompare(active)` | `Boolean` | While `true`, the headphone, song and learned layers are turned off (glide 150 ms) so the listener hears the user EQ only. Releasing returns smoothly. | Hold-to-compare button. Also reset to `false` when the screen leaves composition. |
 | `setSongAdaptationEnabled(enabled)` | `Boolean` | Toggles only the live song-adaptation layer. When `false` the live offsets are reset. | Optional split control for the live layer; the Sound screen's "Adapt to each song" switch currently sends `setAutoEqEnabled` instead. |
 | `pickAutoEqProfile(profileId)` | `String?` | Saves a manual profile for the active `deviceKey` and applies it. Pass `null` to clear the manual pick and return to automatic matching. Does nothing when there is no active device, and ignores an unknown id. | Use ids from `listDeviceProfiles()`. Manual picks are remembered per device and always apply; confidence reads `1f`. |
@@ -162,7 +174,7 @@ The service calls these. The UI must not call them to implement controls.
 | `attachTuningApplier(applier)` | Service hook that gives the combined curve (baseline + AutoEQ correction + learner + user EQ) to both players. |
 | `start()` / `close()` | Start or stop the ticker, catalog load and persistence in the service lifecycle. |
 | `onActiveDeviceChanged(identity)` | Service signal after the debounced output-device resolution. Resets per-device analysis and loads the learner. |
-| `setUserEq(enabled, curve, balance)` | Service forwards the existing Equalizer settings. The UI changes those through the existing Equalizer controls. |
+| `setUserEqLayer(layer, balance)` | Service forwards the 15-band Equalizer layer (mode, grid/advanced bands, preset, enabled) and balance. The UI changes those through the Equalizer controls. |
 | `onManualEqChanged(bandsDb)` | Service reports a manual EQ slider/preset change as learner ground truth. |
 | `onTrackChanged()` | Service reports a new track; resets the tonal analyser and per-track touch flag. |
 | `onTrackEnded(fractionPlayed)` | Service reports track end; a track played at least 60% without EQ touch is a small learner signal. |
@@ -213,7 +225,7 @@ Suggested names are not yet in the catalog.
 | `bit_perfect_status_waiting` | Waiting for a lossless track on a supported output | Existing bit-perfect status line. |
 | `bit_perfect_status_unavailable` | Not available for this track (%1$s) | Existing bit-perfect status line. |
 | `equalizer` | Equalizer | Existing Equalizer title. |
-| `equalizer_subtitle` | Tone, seven bands and balance | Existing Equalizer subtitle. |
+| `equalizer_subtitle` | Tone, 15 bands and balance | Existing Equalizer subtitle. |
 | `equalizer_footer` | Shapes the sound inside BitChord, before it reaches the system. | Existing Equalizer footer. |
 | `equalizer_bitstream_title` | Not running right now | Existing EQ bypass title for bitstream tracks. |
 | `equalizer_bitstream_subtitle` | This track is sent to the output undecoded | Existing EQ bypass subtitle. |
